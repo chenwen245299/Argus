@@ -773,8 +773,9 @@
    page canvas Dark-Reader style — invert + hue-rotate keeps hues roughly
    intact so figures stay recognizable — and darken the page backing to
    match the inverted paper. Light themes keep the paper white.
-   (.pdf-pages ancestor bumps specificity above PdfViewer's scoped style.) */
-:is([data-theme="dark"], [data-theme="midnight"], [data-theme="aurora"], [data-theme="twilight"], [data-theme="ocean"], [data-theme="mocha"], [data-theme="pine"]) .pdf-canvas {
+   (.pdf-pages ancestor bumps specificity above PdfViewer's scoped style.)
+   Tab overview thumbnails (.tab-overview-page) are copies of those pages. */
+:is([data-theme="dark"], [data-theme="midnight"], [data-theme="aurora"], [data-theme="twilight"], [data-theme="ocean"], [data-theme="mocha"], [data-theme="pine"]) :is(.pdf-canvas, .tab-overview-page) {
   filter: invert(1) hue-rotate(180deg) contrast(0.9);
 }
 

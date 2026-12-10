@@ -640,7 +640,7 @@ export const useArxivStore = defineStore('arxiv', () => {
     })
 
     await loadScheduleStatus()
-    statusPollTimer = setInterval(loadScheduleStatus, 2000)
+    statusPollTimer = setInterval(() => { if (!document.hidden) void loadScheduleStatus() }, 2000)
   }
 
   function unsubscribeEvents() {

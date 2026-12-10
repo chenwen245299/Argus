@@ -27,6 +27,11 @@ fn file_mtime(path: &Path) -> u64 {
 
 fn synced_status(root: &str, slug: &str, paper_path: &Path) -> crate::models::PaperStatus {
     let mut status = paper::read_status(paper_path);
+    if !paper_path.join(".status.json").exists() {
+        // The default is stamped "now"; keep the entry identical between scans
+        // so an unchanged library neither rewrites index.json nor patches rows.
+        status.last_updated.clear();
+    }
     let has_ai_summary = ai_summary::has_summary(root, slug);
     if status.ai_summary_done != has_ai_summary {
         status.ai_summary_done = has_ai_summary;
@@ -99,8 +104,9 @@ pub fn scan_library(root: &str) -> Result<Vec<PaperIndexEntry>, String> {
     // ── Step 1: Load existing cache ──────────────────────────────────────────
     let index_path = Path::new(root).join(".argus").join("index.json");
     let mut cache: HashMap<String, PaperIndexEntry> = HashMap::new();
-    if let Ok(content) = std::fs::read_to_string(&index_path) {
-        if let Ok(index_file) = serde_json::from_str::<IndexFile>(&content) {
+    let previous = std::fs::read_to_string(&index_path).ok();
+    if let Some(content) = &previous {
+        if let Ok(index_file) = serde_json::from_str::<IndexFile>(content) {
             for entry in index_file.papers {
                 cache.insert(entry.slug.clone(), entry);
             }
@@ -184,7 +190,12 @@ pub fn scan_library(root: &str) -> Result<Vec<PaperIndexEntry>, String> {
     let index_file = IndexFile {
         papers: entries.clone(),
     };
+    // Scans run every minute in each window and on every focus. Rewriting an
+    // unchanged index would upload it again on a synced library each time.
     if let Ok(content) = serde_json::to_string_pretty(&index_file) {
+        if previous.as_deref() == Some(content.as_str()) {
+            return Ok(entries);
+        }
         if let Err(e) = crate::fsutil::atomic_write_str(&index_path, &content) {
             eprintln!("[scan] failed to write index.json: {e}");
         }
@@ -243,6 +254,23 @@ mod cache_tests {
     }
 
     #[test]
+    fn unchanged_scan_leaves_the_index_file_alone() {
+        let lib = TestLibrary::new();
+        lib.write_title("Title", 100_000_000);
+        scan_library(lib.root()).unwrap();
+        let index = lib.0.join(".argus/index.json");
+        let stamp = UNIX_EPOCH + Duration::new(1_700_000_000, 0);
+        File::options().write(true).open(&index).unwrap().set_times(FileTimes::new().set_modified(stamp)).unwrap();
+        scan_library(lib.root()).unwrap();
+        assert_eq!(std::fs::metadata(&index).unwrap().modified().unwrap(), stamp);
+        // A real change is still written.
+        lib.write_title("Changed", 300_000_000);
+        scan_library(lib.root()).unwrap();
+        assert_ne!(std::fs::metadata(&index).unwrap().modified().unwrap(), stamp);
+        assert!(std::fs::read_to_string(&index).unwrap().contains("Changed"));
+    }
+
+    #[test]
     fn legacy_second_precision_cache_is_rebuilt() {
         let lib = TestLibrary::new();
         lib.write_title("Current title", 100_000_000);
@@ -263,13 +291,19 @@ mod scan_bench {
     use std::time::Instant;
 
     fn make_library(n: usize) -> PathBuf {
+        make_library_in(n, false)
+    }
+
+    /// `nested`: every paper inside one of 20 collections, as imports file them.
+    fn make_library_in(n: usize, nested: bool) -> PathBuf {
         let root = std::env::temp_dir()
             .join(format!("argus-scan-bench-{}", uuid::Uuid::new_v4().simple()));
         // Without this the index.json write fails and the second scan silently
         // re-reads every meta.json — i.e. it would not measure the cached path.
         std::fs::create_dir_all(root.join(".argus")).unwrap();
         for i in 0..n {
-            let dir = root.join("papers").join(format!("paper{i:05}"));
+            let parent = if nested { root.join("papers").join(format!("collection{:02}", i % 20)) } else { root.join("papers") };
+            let dir = parent.join(format!("paper{i:05}"));
             std::fs::create_dir_all(&dir).unwrap();
             let meta = serde_json::json!({
                 "id": format!("id{i}"),
@@ -308,6 +342,20 @@ mod scan_bench {
             println!(
                 "{n:>5} papers | cold(first scan) {cold_ms:>8.1}ms | warm(mtime cache hit) {warm_ms:>8.1}ms",
             );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn time_scan_with_papers_in_collections() {
+        for n in [100usize, 500, 2000] {
+            let root = make_library_in(n, true);
+            let r = root.to_str().unwrap();
+            super::scan_library(r).unwrap();
+            let t = Instant::now();
+            assert_eq!(super::scan_library(r).unwrap().len(), n);
+            println!("{n:>5} papers in collections | warm scan {:>9.1}ms", t.elapsed().as_secs_f64() * 1000.0);
             let _ = std::fs::remove_dir_all(&root);
         }
     }

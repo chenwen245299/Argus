@@ -34,13 +34,8 @@ export default defineConfig({
     ],
   },
   build: {
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          // llamaindex + its tokenizer are large — isolate them for lazy loading.
-          'llamaindex-vendor': ['llamaindex'],
-        },
-      },
-    },
+    // No manualChunks for llamaindex: chunker.ts already imports it lazily, and
+    // naming its chunk pulled Rollup's shared CommonJS helper into that 6 MB file,
+    // so renderMarkdown and PdfViewer loaded all of it in every window at startup.
   },
 })

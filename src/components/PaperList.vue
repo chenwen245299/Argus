@@ -32,6 +32,8 @@ import type { Collection, Note, PaperIndexEntry, PaperMeta, SortField, SortDir }
 
 const { t } = useI18n()
 const library = useLibraryStore()
+// MainView keeps this list mounted (hidden) while a paper is open.
+const props = withDefaults(defineProps<{ shown?: boolean }>(), { shown: true })
 const ranks = useRanksStore()
 function venueBadges(venue?: string | null) {
   if (isUnpublishedVenue(venue)) return []
@@ -557,6 +559,24 @@ async function refreshCanvasNoteTitles(slugs: string[]) {
   }
 }
 
+/** Re-reads some rows' titles and merges them in. A full reload started since
+ *  then reads the same rows later, so it wins. */
+async function refreshSomeCanvasNoteTitles(slugs: string[]) {
+  const seq = canvasNoteLoadSeq
+  try {
+    const map = await invoke<Record<string, string[]>>('get_canvas_note_titles_map', { slugs })
+    if (seq !== canvasNoteLoadSeq) return
+    const next = { ...canvasNoteTitles.value }
+    for (const slug of slugs) {
+      if (map[slug]?.length) next[slug] = map[slug]
+      else delete next[slug]
+    }
+    canvasNoteTitles.value = next
+  } catch {
+    // Keep what is shown: the next change or reload tries again.
+  }
+}
+
 async function refreshCanvasNoteTitle(slug: string) {
   if (!slug) return
   try {
@@ -573,11 +593,34 @@ async function refreshCanvasNoteTitle(slug: string) {
   }
 }
 
+// Which notes a paper has on canvases lives in its meta.json: re-read a row's
+// titles when its meta stamp changes (an edit here, or synced from another
+// device while a paper was open), and all of them for another library.
+let canvasNoteRoot: string | null | undefined
+let canvasNoteStamps = new Map<string, number | undefined>()
 watch(
-  () => sorted.value.map(p => p.slug).join('|'),
-  () => refreshCanvasNoteTitles(sorted.value.map(p => p.slug)),
+  () => [library.currentPath, sorted.value.map(p => `${p.slug}:${p.meta_mtime ?? ''}`).join('|')] as const,
+  () => {
+    const rows = sorted.value
+    const stamps = new Map(rows.map(p => [p.slug, p.meta_mtime]))
+    if (canvasNoteRoot !== library.currentPath) {
+      canvasNoteRoot = library.currentPath
+      canvasNoteStamps = stamps
+      void refreshCanvasNoteTitles(rows.map(p => p.slug))
+      return
+    }
+    const changed = rows
+      .filter(p => !canvasNoteStamps.has(p.slug) || canvasNoteStamps.get(p.slug) !== p.meta_mtime)
+      .map(p => p.slug)
+    canvasNoteStamps = stamps
+    if (changed.length) void refreshSomeCanvasNoteTitles(changed)
+  },
   { immediate: true },
 )
+
+// A menu over the list must not outlive it: it is teleported out, and the list
+// is only hidden when a paper opens (from another window, or the tab overview).
+watch(() => props.shown, shown => { if (!shown) closeCtx() })
 
 function formatAuthors(authors: string[]): string {
   if (authors.length === 0) return '—'
@@ -1254,21 +1297,17 @@ async function streamSummary(item: PaperIndexEntry, openSummary: boolean) {
   cleanupAiSummaryStream(item.slug)
   const eventSafeSlug = item.slug.replace(/[^A-Za-z0-9:_/-]/g, '-')
   const unlistenStream = await listen<{ delta?: string; done?: boolean }>(`ai-summary-${eventSafeSlug}`, (ev) => {
-    const job = aiSummaryJobs.value[item.slug]
-    if (!job) return
-    if (ev.payload.delta) {
-      setAiSummaryJob(item.slug, { stage: 'ai', generatedChars: job.generatedChars + ev.payload.delta.length })
-    }
-    if (ev.payload.done && job.stage === 'ai') {
+    if (!aiSummaryJobs.value[item.slug]) return
+    if (ev.payload.delta) paperTasks.addAiSummaryChars(item.slug, ev.payload.delta.length)
+    if (ev.payload.done && aiSummaryJobs.value[item.slug]?.stage === 'ai') {
       setAiSummaryJob(item.slug, { stage: 'saving' })
     }
   })
   // Thinking-model channel (e.g. Kimi K2): count reasoning chars so progress is
   // visible during the thinking phase instead of a static "生成中".
   const unlistenReasoning = await listen<{ delta?: string }>(`ai-summary-${eventSafeSlug}-reasoning`, (ev) => {
-    const job = aiSummaryJobs.value[item.slug]
-    if (!job || !ev.payload.delta) return
-    setAiSummaryJob(item.slug, { stage: 'ai', reasoningChars: (job.reasoningChars ?? 0) + ev.payload.delta.length })
+    if (!ev.payload.delta) return
+    paperTasks.addAiSummaryChars(item.slug, 0, ev.payload.delta.length)
   })
   aiSummaryStreamUnlisteners.set(item.slug, () => { unlistenStream(); unlistenReasoning() })
   try {

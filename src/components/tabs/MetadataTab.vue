@@ -525,6 +525,9 @@ function fmtDate(iso: string) {
 
 // ── Fulltext ──────────────────────────────────────────────────────────────────
 const fulltext = ref('')
+// Counted once per change rather than in the template, where splitting a whole
+// book's text ran again on every keystroke in any field of this tab.
+const fulltextWordCount = computed(() => fulltext.value.trim().split(/\s+/).length)
 const fulltextLoading = ref(false)
 const fulltextEditing = ref(false)
 const fulltextDraft = ref('')
@@ -872,7 +875,7 @@ async function extractAbstract() {
           <div class="label fulltext-label-row">
             <span>{{ t('meta.fulltext') }}</span>
             <div class="section-actions">
-              <span v-if="fulltext" class="fulltext-chars">{{ t('meta.fulltextWords', { n: fulltext.trim().split(/\s+/).length.toLocaleString() }) }}</span>
+              <span v-if="fulltext" class="fulltext-chars">{{ t('meta.fulltextWords', { n: fulltextWordCount.toLocaleString() }) }}</span>
               <button
                 class="copy-section-btn"
                 :disabled="fulltextLoading || fulltextSaving"

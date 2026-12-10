@@ -100,7 +100,11 @@ const peakTooltip = computed(() => {
 // A window that was hidden or asleep misses ticks (timers are throttled), so
 // re-read the clock the moment it is looked at again.
 function refreshPriceClock() { priceClockTs.value = Date.now() }
-function onPriceClockVisibility() { if (!document.hidden) refreshPriceClock() }
+function onPriceClockVisibility() {
+  if (document.hidden) return
+  refreshPriceClock()
+  void syncArxivStatus()
+}
 
 // Aggregate embed-vector progress across all running collection jobs so the
 // toolbar shows a single status chip while embeddings are being built.
@@ -494,15 +498,9 @@ async function analyzeOnePaper(slug: string): Promise<void> {
 
   const eventSafeSlug = slug.replace(/[^A-Za-z0-9:_/-]/g, '-')
   const unlistenStream = await listen<{ delta?: string; done?: boolean }>(`ai-summary-${eventSafeSlug}`, (ev) => {
-    const job = aiSummaryJobs.value[slug]
-    if (!job) return
-    if (ev.payload.delta) {
-      paperTasks.setAiSummaryJob(slug, {
-        stage: 'ai',
-        generatedChars: job.generatedChars + ev.payload.delta.length,
-      })
-    }
-    if (ev.payload.done && job.stage === 'ai') {
+    if (!aiSummaryJobs.value[slug]) return
+    if (ev.payload.delta) paperTasks.addAiSummaryChars(slug, ev.payload.delta.length)
+    if (ev.payload.done && aiSummaryJobs.value[slug]?.stage === 'ai') {
       paperTasks.setAiSummaryJob(slug, { stage: 'saving' })
     }
   })
@@ -510,9 +508,8 @@ async function analyzeOnePaper(slug: string): Promise<void> {
   // shows live progress during the (often long) thinking phase instead of
   // sitting on a static "生成中" with no number.
   const unlistenReasoning = await listen<{ delta?: string }>(`ai-summary-${eventSafeSlug}-reasoning`, (ev) => {
-    const job = aiSummaryJobs.value[slug]
-    if (!job || !ev.payload.delta) return
-    paperTasks.setAiSummaryJob(slug, { stage: 'ai', reasoningChars: (job.reasoningChars ?? 0) + ev.payload.delta.length })
+    if (!ev.payload.delta) return
+    paperTasks.addAiSummaryChars(slug, 0, ev.payload.delta.length)
   })
 
   try {
@@ -834,8 +831,9 @@ onMounted(async () => {
   })
   // Sync current analysis state immediately on mount (handles missed events)
   await syncArxivStatus()
-  // Poll every 5 s so the indicator stays correct even if events were missed
-  statusPollTimer = setInterval(syncArxivStatus, 5000)
+  // Poll every 5 s so the indicator stays correct even if events were missed;
+  // not while the window is hidden (it catches up when shown again).
+  statusPollTimer = setInterval(() => { if (!document.hidden) void syncArxivStatus() }, 5000)
 
   // Load AI settings so we know whether any model uses peak pricing, and tick
   // the price clock every 30 s so the peak/off-peak chip flips on time.
@@ -1161,7 +1159,7 @@ onUnmounted(() => {
     <div class="tb-sep" />
 
     <!-- AI hub: arXiv recommendations + library chat -->
-    <div v-if="library.currentPath" class="ai-hub-wrap">
+    <div v-if="library.currentPath" class="ai-hub-wrap" :class="{ 'ai-busy': aiBusy }">
       <button
         class="tb-btn ai-hub-btn rainbow-chip"
         :class="{ 'ai-busy': aiBusy }"
@@ -1646,8 +1644,23 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
-.ai-hub-btn.ai-busy {
+/* The glow while an AI task runs. The button clips its overflow, so it sits on
+   the wrapper (same box: the menu is absolutely positioned); only its opacity
+   animates, where an animated box-shadow repainted every frame for the whole
+   run. */
+.ai-hub-wrap.ai-busy::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-pill);
+  box-shadow: 0 0 10px 3px rgba(255, 77, 125, 0.32), 0 0 6px 1px rgba(139, 92, 246, 0.2);
+  opacity: 0;
+  pointer-events: none;
   animation: arxiv-breathe 1.8s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ai-hub-wrap.ai-busy::after { animation: none; opacity: 0.6; }
+  .arxiv-pulse-dot { animation: none; }
 }
 
 .ai-hub-menu {
@@ -1691,8 +1704,7 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 @keyframes arxiv-breathe {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 77, 125, 0); }
-  50%       { box-shadow: 0 0 10px 3px rgba(255, 77, 125, 0.32), 0 0 6px 1px rgba(139, 92, 246, 0.2); }
+  50% { opacity: 1; }
 }
 
 .arxiv-pulse-dot {
@@ -1853,28 +1865,6 @@ onUnmounted(() => {
   color: color-mix(in srgb, var(--accent) 82%, #475569);
   border-color: color-mix(in srgb, var(--accent) 46%, var(--border-default));
   background: color-mix(in srgb, var(--accent) 9%, var(--bg-secondary));
-}
-.batch-btn.batch-running {
-  color: #ef4444;
-  border-color: color-mix(in srgb, #ef4444 40%, var(--border-default));
-  animation: batch-breathe 1.8s ease-in-out infinite;
-}
-.batch-btn.batch-stopping,
-.batch-btn.batch-stopping:hover {
-  color: var(--text-tertiary);
-  border-color: var(--border-default);
-  background: var(--bg-secondary);
-  animation: none;
-  cursor: not-allowed;
-  opacity: 0.7;
-}
-.batch-btn.batch-running:hover {
-  background: color-mix(in srgb, #ef4444 9%, var(--bg-secondary));
-  border-color: color-mix(in srgb, #ef4444 55%, var(--border-default));
-}
-@keyframes batch-breathe {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
-  50%       { box-shadow: 0 0 8px 2px rgba(239, 68, 68, 0.22); }
 }
 .batch-btn-label {
   font-weight: 600;

@@ -3,6 +3,7 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useSettingsStore } from '../../stores/settings'
 import { useAiStore } from '../../stores/ai'
+import type { AppSettings } from '../../types'
 
 const { t } = useI18n()
 const settingsStore = useSettingsStore()
@@ -391,6 +392,59 @@ const selectedSectionsProvider = computed(() =>
 )
 const availableSectionsModels = computed(() => selectedSectionsProvider.value?.models ?? [])
 
+// ── Set for all ──────────────────────────────────────────────────────────────
+// One provider/model choice written into every task's own pair at once. There
+// is no separate stored "global" value: each task keeps its own fields, so a
+// task changed afterwards simply makes the top selector read as mixed.
+type TaskModelKeys = readonly [keyof AppSettings, keyof AppSettings]
+const TASK_MODEL_KEYS: readonly TaskModelKeys[] = [
+  ['translate_ai_provider_id', 'translate_ai_model_id'],
+  ['title_ai_provider_id', 'title_ai_model_id'],
+  ['metadata_ai_provider_id', 'metadata_ai_model_id'],
+  ['abstract_ai_provider_id', 'abstract_ai_model_id'],
+  ['ai_summary_provider_id', 'ai_summary_model_id'],
+  ['sections_ai_provider_id', 'sections_ai_model_id'],
+]
+const MIXED = '__mixed__'
+
+// The value every task shares ('' = all use the default), or MIXED.
+function sharedValue(index: 0 | 1): string {
+  const values = new Set(TASK_MODEL_KEYS.map(keys =>
+    (settingsStore.settings[keys[index]] as string | undefined) || ''))
+  return values.size === 1 ? [...values][0] : MIXED
+}
+
+const bulkProviderId = computed(() => sharedValue(0))
+const bulkModelId = computed(() => bulkProviderId.value === MIXED ? MIXED : sharedValue(1))
+const bulkProvider = computed(() =>
+  aiStore.settings.providers.find(p => p.id === bulkProviderId.value)
+)
+const bulkModels = computed(() => bulkProvider.value?.models ?? [])
+const bulkApplied = ref(false)
+let bulkAppliedTimer: ReturnType<typeof setTimeout> | null = null
+
+async function saveForAllTasks(providerId: string | undefined, modelId: string | undefined) {
+  const patch: Partial<AppSettings> = {}
+  for (const [providerKey, modelKey] of TASK_MODEL_KEYS) {
+    Object.assign(patch, { [providerKey]: providerId, [modelKey]: modelId })
+  }
+  await settingsStore.save(patch)
+  if (bulkProviderId.value !== (providerId ?? '') || bulkModelId.value !== (modelId ?? '')) return
+  bulkApplied.value = true
+  if (bulkAppliedTimer) clearTimeout(bulkAppliedTimer)
+  bulkAppliedTimer = setTimeout(() => { bulkApplied.value = false }, 1800)
+}
+
+async function setBulkProvider(providerId: string) {
+  if (providerId === MIXED) return
+  await saveForAllTasks(providerId || undefined, undefined)
+}
+
+async function setBulkModel(modelId: string) {
+  if (modelId === MIXED || bulkProviderId.value === MIXED) return
+  await saveForAllTasks(bulkProviderId.value || undefined, modelId || undefined)
+}
+
 const sectionsPromptValue = computed(() =>
   (settingsStore.settings.sections_ai_prompt?.trim() || DEFAULT_SECTIONS_AI_PROMPT)
 )
@@ -518,6 +572,53 @@ watch(sectionsPromptDraft, (val) => {
   <div class="settings-panel">
     <!-- Title and description come from the AI 随航 heading this panel is a
          tab of; repeating them here would say the same thing twice. -->
+
+    <!-- One provider/model for every task below -->
+    <div v-if="aiStore.settings.providers.length > 0" class="setting-group bulk-group">
+      <div class="bulk-head">
+        <div class="setting-label">{{ t('settings.bulkAiSection') }}</div>
+        <span v-if="bulkApplied" class="saved-pill">
+          {{ t('settings.bulkAiApplied', { count: TASK_MODEL_KEYS.length }) }}
+        </span>
+      </div>
+      <div class="setting-hint" style="margin-bottom: 10px">
+        {{ t('settings.bulkAiDesc', { count: TASK_MODEL_KEYS.length }) }}
+      </div>
+
+      <div class="field-row">
+        <label class="field-label">{{ t('settings.metaAiProvider') }}</label>
+        <select
+          class="field-select"
+          :value="bulkProviderId"
+          @change="setBulkProvider(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-if="bulkProviderId === MIXED" :value="MIXED" disabled>{{ t('settings.bulkAiMixed') }}</option>
+          <option value="">{{ t('settings.metaAiDefault') }}</option>
+          <option
+            v-for="p in aiStore.settings.providers.filter(p => p.enabled)"
+            :key="p.id"
+            :value="p.id"
+          >{{ p.name }}</option>
+        </select>
+      </div>
+
+      <div v-if="bulkProvider && bulkModels.length > 0" class="field-row">
+        <label class="field-label">{{ t('settings.metaAiModel') }}</label>
+        <select
+          class="field-select"
+          :value="bulkModelId"
+          @change="setBulkModel(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-if="bulkModelId === MIXED" :value="MIXED" disabled>{{ t('settings.bulkAiMixed') }}</option>
+          <option value="">{{ t('settings.metaAiDefault') }}</option>
+          <option
+            v-for="m in bulkModels"
+            :key="m.id"
+            :value="m.id"
+          >{{ m.display_name || m.id }}</option>
+        </select>
+      </div>
+    </div>
 
     <!-- Translate model and prompt -->
     <div class="setting-group">
@@ -914,6 +1015,23 @@ h2 { font-size: 18px; font-weight: 600; margin-bottom: 8px; color: var(--text-pr
   letter-spacing: 0;
 }
 .setting-hint { font-size: var(--font-size-xs); color: var(--text-tertiary); line-height: 1.4; }
+
+.bulk-group {
+  padding: 14px 16px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+.bulk-group .field-select { background: var(--bg-primary); }
+.bulk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 22px;
+  margin-bottom: 4px;
+}
+.bulk-head .setting-label { margin-bottom: 0; }
 
 .no-providers {
   font-size: var(--font-size-sm);

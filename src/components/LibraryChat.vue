@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { vDraft, type DraftHolder } from '../utils/draftInput'
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import ChatMessageQueue from './ChatMessageQueue.vue'
 import ContextMeter from './ContextMeter.vue'
+import PaperPickerDialog from './PaperPickerDialog.vue'
 import ChatRunStats from './ChatRunStats.vue'
 import ChatConversationCost from './ChatConversationCost.vue'
 import ChatBranchOrigin from './ChatBranchOrigin.vue'
@@ -9,8 +11,9 @@ import ChatBranchToggle from './ChatBranchToggle.vue'
 import { useConversationBranches } from '../composables/useConversationBranches'
 import { cloneBranchRecords, branchImageFiles, type ConversationBranch } from '../utils/chatBranches'
 import { hasVisibleChatAnswer } from '../utils/chatAnswerVisibility'
+import { withoutWrite, writesForConversation } from '../utils/writeApprovals'
 import { beginChatRun, applyRunUsage, conversationChatRuns, legacyChatRun, recordCompactionUsage, type ChatRun } from '../utils/chatRunStats'
-import { applyContextCheckpoint, estimateContextText, withContextDraft, historyFingerprint,
+import { applyContextCheckpoint, estimateContextText, historyFingerprint,
   type ContextCheckpoint, type ContextUsage, type PreparedContext } from '../utils/chatContext'
 import { useChatSendQueue, useChatQueueEditor, type QueuedChatMessage } from '../utils/chatSendQueue'
 import { useChatScroll } from '../utils/chatScroll'
@@ -33,7 +36,6 @@ import ChatPageImage from './ChatPageImage.vue'
 import ChatAnswerBody from './ChatAnswerBody.vue'
 import ImagePreviewActions from './ImagePreviewActions.vue'
 import { SEND_PAPER_IMAGE_TOOL, type AgentStepImage } from '../types/chatImages'
-import { sortPapersByRecentAccess } from '../utils/recentPapers'
 import { serveAddPapersToChat } from '../utils/chatPapers'
 import { estimateCostCny } from '../utils/modelPricing'
 import { modelOffer, modelSizeLabel } from '../utils/modelOffers'
@@ -561,6 +563,9 @@ const conversationRuns = computed(() => activeConv.value ? conversationChatRuns(
 const activeConvId = ref<string | null>(null)
 watch(activeConvId, () => { branchError.value = '' })
 const input = ref('')
+// The composer binds through this holder so typing never re-renders the conversation.
+const draft: DraftHolder = { text: input }
+const contextDraft = () => ({ text: input.value, attachments: attachments.value })
 const attachments = ref<Attachment[]>([])
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const previewImage = ref<string | null>(null)
@@ -649,29 +654,34 @@ function fallbackTitle(f: AgentFallback): string {
 
 // ── Agent write confirmations ────────────────────────────────────────────────
 //
-// The agent's one writing tool (create_paper_note) parks its request here and
-// waits. The card above the composer shows the first one; the rest queue behind
-// it, since two conversations can be generating at once. Nothing is written
-// until `answerWrite` sends an approval back — the backend defaults every other
+// The agent's writing tools park their request here and wait. A request belongs
+// to the conversation whose answer asked for it (`convId`), not to the one that
+// happens to be open. The card above the composer shows the open conversation's
+// first request; the rest queue behind it, since two conversations can be
+// generating at once, and another conversation's request waits (orange dot in
+// the list) until the user returns to it. Nothing is written until
+// `answerWrite` sends an approval back — the backend defaults every other
 // outcome (timeout, stop, this window closing) to "do not write".
 interface PendingWrite { requestId: string; preview: AgentWritePreview; targetId: string; convId: string }
 const pendingWrites = ref<PendingWrite[]>([])
-const currentWrite = computed<PendingWrite | null>(() => pendingWrites.value[0] ?? null)
+const visibleWrites = computed(() => writesForConversation(pendingWrites.value, activeConvId.value))
+const currentWrite = computed<PendingWrite | null>(() => visibleWrites.value[0] ?? null)
 const awaitingApprovalConvIds = computed(() => new Set(pendingWrites.value.map(write => write.convId)))
 
 function answerWrite(approved: boolean, passageColors?: string[]) {
+  // Only ever the open conversation's own request.
   const pending = currentWrite.value
   if (!pending) return
   // Drop it from the queue first: the button must not stay live for a request
   // that has already been answered.
-  pendingWrites.value = pendingWrites.value.slice(1)
+  pendingWrites.value = withoutWrite(pendingWrites.value, pending.requestId)
   invoke('resolve_agent_write', { requestId: pending.requestId, approved, passageColors: approved ? passageColors ?? null : null }).catch(() => {})
 }
 
 /** Take a request off the queue without answering — the backend has already
  *  stopped waiting for it (timeout, or the user stopped the generation). */
 function dismissWrite(requestId: string) {
-  pendingWrites.value = pendingWrites.value.filter(w => w.requestId !== requestId)
+  pendingWrites.value = withoutWrite(pendingWrites.value, requestId)
 }
 
 const modelPickerMsg = computed(() =>
@@ -829,8 +839,9 @@ function reasoningText(a: { reasoningContent?: string; displayReasoning?: string
   return (a.streaming ? a.displayReasoning ?? a.reasoningContent : a.reasoningContent) ?? ''
 }
 
+// The dialog owns its search box and tabs (PaperPickerDialog), so typing a
+// query there re-renders only the dialog, not this whole conversation.
 const paperPickerOpen = ref(false)
-const paperPickerSearch = ref('')
 const selectedPaperSlugs = computed(() => {
   const conv = conversations.value.find(c => c.id === activeConvId.value)
   return conv?.selectedPaperSlugs ?? []
@@ -884,21 +895,8 @@ const pinLimitNotice = `最多固定 ${MAX_PINNED_PAPERS} 篇，先取消一些�
 /** Hover text for the pinned counter — computed so the template stays O(1). */
 const pinnedTitles = computed(() => selectedPapers.value.map(p => p.title).join('\n'))
 
-const pickerPapers = computed(() => {
-  const q = paperPickerSearch.value.trim().toLowerCase()
-  const papers = sortPapersByRecentAccess(allPapers.value)
-  if (!q) return papers
-  return papers.filter(p =>
-    p.title.toLowerCase().includes(q) ||
-    p.authors.some(a => a.toLowerCase().includes(q)) ||
-    String(p.year ?? '').includes(q)
-  )
-})
-
 function openPaperPicker() {
-  paperPickerSearch.value = ''
-  // The dialog is "固定文献", so it opens on the list you pin from.
-  pickerTab.value = 'available'
+  // Mounted afresh each time: an empty search on the 未固定 tab.
   paperPickerOpen.value = true
   // Papers imported or deleted in the main window since this one opened.
   void loadPaperCounts()
@@ -966,20 +964,6 @@ async function applyPapersFromGraph(slugs: string[]) {
     unknown: requested.length - incoming.length,
   }
 }
-
-// The picker used to interleave chosen and unchosen papers, so finding what was
-// already in the context meant scanning the whole list for badges. They're two
-// tabs now — with hundreds of papers, stacked sections still meant scrolling
-// past the whole library to reach the other group.
-type PickerTab = 'available' | 'added'
-const pickerTab = ref<PickerTab>('available')
-
-const pickerSelectedPapers = computed(() =>
-  pickerPapers.value.filter(p => selectedPaperSlugs.value.includes(p.slug)))
-const pickerUnselectedPapers = computed(() =>
-  pickerPapers.value.filter(p => !selectedPaperSlugs.value.includes(p.slug)))
-const pickerVisiblePapers = computed(() =>
-  pickerTab.value === 'added' ? pickerSelectedPapers.value : pickerUnselectedPapers.value)
 
 function openModelPicker(msgId: string, e: MouseEvent) {
   if (modelPickerMsgId.value === msgId) {
@@ -1653,7 +1637,7 @@ const contextDisplay = computed(() => {
   const usage = activeConv.value?.contextUsage
   const sel = effectiveModel()
   if (!usage || !sel || usage.providerId !== sel.providerId || usage.modelId !== sel.modelId) return null
-  return withContextDraft(usage, input.value, attachments.value)
+  return usage
 })
 function markCompacting(id: string, on: boolean) {
   const next = new Set(contextCompacting.value)
@@ -1777,7 +1761,6 @@ function resetNewConversationContext() {
   queueEditor.cancel(false)
   input.value = ''
   paperPickerOpen.value = false
-  paperPickerSearch.value = ''
   modelPickerMsgId.value = null
   expandedSources.value = []
   expandedContextId.value = null
@@ -2246,6 +2229,8 @@ async function runAssistantRequestImpl(
       const p = e.payload
       if (!p?.requestId || !p.preview) return
       pendingWrites.value = [...pendingWrites.value, { requestId: p.requestId, preview: p.preview, targetId: target.id, convId: conv.id }]
+      // Its row carries the orange dot: a folded branch would hide it.
+      revealBranch(conv.id)
     },
   ))
   offs.push(await listen<{ requestId: string }>(`${eventName}-confirm-close`, (e) => {
@@ -2740,7 +2725,9 @@ onMounted(async () => {
   // The library-chat window persists across library switches, so reload all
   // per-library data when the active library changes — otherwise it would show
   // (and, worse, save) the previous library's conversations against the new one.
-  unlistenLibraryChanged = await listen('library-changed', async () => {
+  unlistenLibraryChanged = await listen<string>('library-changed', async event => {
+    // Only a different library resets the chat.
+    if (conversationLibraryRoot && event.payload === conversationLibraryRoot) return
     closePreview()
     // First, so that anything already in flight is barred from writing: the
     // backend has already switched roots, and a stream that settles after this
@@ -3225,7 +3212,7 @@ onUnmounted(() => {
                         icon="fluent:chevron-down-24-regular"
                       />
                       思考过程
-                      <span v-if="activeAnswer(msg).streaming && !activeAnswer(msg).content" class="reasoning-live-dot" />
+                      <span v-if="activeAnswer(msg).streaming && !(activeAnswer(msg).displayContent ?? activeAnswer(msg).content)" class="reasoning-live-dot" />
                       <span class="reasoning-count">{{ reasoningStats(activeAnswer(msg).id, reasoningText(activeAnswer(msg))) }}</span>
                     </button>
                     <pre
@@ -3396,7 +3383,7 @@ onUnmounted(() => {
             v-if="currentWrite"
             :key="currentWrite.requestId"
             :preview="currentWrite.preview"
-            :queued="pendingWrites.length - 1"
+            :queued="visibleWrites.length - 1"
             @approve="answerWrite(true, $event)"
             @reject="answerWrite(false)"
           />
@@ -3454,7 +3441,7 @@ onUnmounted(() => {
             <!-- Enter queues while generating; Cmd/Ctrl+Enter steers immediately. -->
             <textarea
               ref="textareaEl"
-              v-model="input"
+              v-draft="draft"
               class="chat-input"
               :placeholder="loading ? t('libraryChat.inputPlaceholderBusy') : t('libraryChat.inputPlaceholder')"
               rows="1"
@@ -3583,7 +3570,7 @@ onUnmounted(() => {
               <ChatRunStats :turns="activeConv?.messages.filter(m => m.role === 'user').length ?? 0" :runs="conversationRuns" />
               <div class="footer-right">
                 <ChatConversationCost :runs="conversationRuns" />
-                <ContextMeter :key="activeConvId ?? 'new'" :usage="contextDisplay" :busy="composerBusy"
+                <ContextMeter :key="activeConvId ?? 'new'" :usage="contextDisplay" :draft="contextDraft" :busy="composerBusy"
                   :compacting="!!activeConvId && contextCompacting.has(activeConvId)"
                   :error="activeConvId ? contextErrors[activeConvId] : ''" :notice="activeConvId ? contextNotices[activeConvId] : ''"
                   @compact="compactContextNow" @inspect="inspectContext" />
@@ -3641,77 +3628,19 @@ onUnmounted(() => {
     </div>
   </Teleport>
 
-  <Teleport to="body">
-    <div v-if="paperPickerOpen" class="paper-picker-overlay" @click.self="paperPickerOpen = false">
-      <div class="paper-picker-dialog">
-        <div class="paper-picker-header">
-          <span class="paper-picker-title">固定文献</span>
-          <button class="paper-picker-close" @click="paperPickerOpen = false">
-            <Icon icon="fluent:dismiss-24-regular" width="14" height="14" />
-          </button>
-        </div>
-        <input v-model="paperPickerSearch" class="paper-picker-search" placeholder="搜索标题、作者、年份..." autofocus />
-        <div class="paper-picker-tabs">
-          <button
-            class="paper-picker-tab"
-            :class="{ active: pickerTab === 'available' }"
-            @click="pickerTab = 'available'"
-          >
-            未固定
-            <span class="paper-picker-tab-count">{{ pickerUnselectedPapers.length }}</span>
-          </button>
-          <button
-            class="paper-picker-tab"
-            :class="{ active: pickerTab === 'added' }"
-            @click="pickerTab = 'added'"
-          >
-            已固定
-            <span class="paper-picker-tab-count">{{ pickerSelectedPapers.length }}</span>
-          </button>
-          <!-- Keyed on the stored list, not the visible one: pins whose paper
-               is gone are invisible here and must still be clearable. -->
-          <button
-            v-if="pickerTab === 'added' && selectedPaperSlugs.length"
-            class="paper-picker-clear"
-            @click="clearSelectedPapers"
-          >全部取消</button>
-        </div>
-
-        <div class="paper-picker-list">
-          <div v-if="pickerTab === 'available' && pinLimitReached" class="paper-picker-limit">
-            {{ pinLimitNotice }}
-          </div>
-          <div v-if="pickerTab === 'added' && stalePinCount > 0" class="paper-picker-stale">
-            <!-- 「另有」 only reads right with live pins listed below it. -->
-            <span>{{ pickerSelectedPapers.length ? '另有' : '有' }} {{ stalePinCount }} 篇固定的文献已不在文献库里（可能被删除或改名），提问时不会发给模型。</span>
-            <button class="paper-picker-stale-btn" @click="removeStalePins">移除这 {{ stalePinCount }} 篇</button>
-          </div>
-          <div
-            v-if="pickerVisiblePapers.length === 0 && !(pickerTab === 'added' && stalePinCount > 0 && !selectedPapers.length)"
-            class="paper-picker-empty"
-          >
-            {{ pickerTab === 'added' && !selectedPapers.length ? '还没有固定任何文献' : '暂无匹配文献' }}
-          </div>
-          <button
-            v-for="paper in pickerVisiblePapers"
-            :key="paper.slug"
-            class="paper-picker-item"
-            :class="{ 'is-capped': pickerTab === 'available' && pinLimitReached }"
-            :aria-disabled="pickerTab === 'available' && pinLimitReached ? 'true' : undefined"
-            :title="pickerTab === 'available' && pinLimitReached ? pinLimitNotice : undefined"
-            @click="toggleSelectedPaper(paper)"
-          >
-            <span class="paper-picker-item-title">{{ paper.title }}</span>
-            <span class="paper-picker-item-meta">
-              {{ paper.authors.slice(0, 2).join(', ') }}{{ paper.authors.length > 2 ? ' 等' : '' }}
-              <template v-if="paper.year"> · {{ paper.year }}</template>
-            </span>
-            <span v-if="pickerTab === 'added'" class="paper-picker-badge">点击取消</span>
-          </button>
-        </div>
-      </div>
-    </div>
-  </Teleport>
+  <PaperPickerDialog
+    v-if="paperPickerOpen"
+    :papers="allPapers"
+    :selected-slugs="selectedPaperSlugs"
+    :live-pin-count="selectedPapers.length"
+    :stale-pin-count="stalePinCount"
+    :pin-limit-reached="pinLimitReached"
+    :pin-limit-notice="pinLimitNotice"
+    @close="paperPickerOpen = false"
+    @toggle="toggleSelectedPaper"
+    @clear="clearSelectedPapers"
+    @remove-stale="removeStalePins"
+  />
 
   <!-- Attachment preview lightbox -->
   <Teleport to="body">
@@ -3920,6 +3849,7 @@ onUnmounted(() => {
 
 /* Breathing dot: a conversation still generating while the user looks elsewhere. */
 .conv-pulse {
+  position: relative;
   display: inline-block;
   width: 6px;
   height: 6px;
@@ -3932,8 +3862,8 @@ onUnmounted(() => {
 }
 .conv-pulse.awaiting-approval { --conv-pulse-color: var(--status-awaiting-approval); }
 @keyframes conv-breathe {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--conv-pulse-color) 55%, transparent); }
-  50% { opacity: 0.45; box-shadow: 0 0 0 4px transparent; }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
 
 .conv-item.is-branch::before {
@@ -5601,6 +5531,7 @@ onUnmounted(() => {
 
 /* The conversation-list counterpart of the blue keepalive dot. */
 .conv-cache-dot {
+  position: relative;
   display: inline-block;
   width: 6px;
   height: 6px;
@@ -5612,8 +5543,8 @@ onUnmounted(() => {
   animation: conv-cache-breathe 2.4s ease-in-out infinite;
 }
 @keyframes conv-cache-breathe {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-cache-warm) 45%, transparent); }
-  50% { opacity: 0.4; box-shadow: 0 0 0 4px transparent; }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
 }
 .agent-rounds-label { color: var(--text-tertiary); white-space: nowrap; }
 .agent-rounds:hover .agent-rounds-label { color: var(--text-primary); }
@@ -5663,16 +5594,37 @@ onUnmounted(() => {
 }
 /* The same blue cache state on the tool-settings button. */
 .ks-dot.warm {
+  position: relative;
   background: var(--status-cache-warm);
   margin: 0 3px;
   animation: ks-dot-breathe 2.4s ease-in-out infinite;
 }
 @keyframes ks-dot-breathe {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-cache-warm) 45%, transparent); }
-  50% { opacity: 0.35; box-shadow: 0 0 0 4px transparent; }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+/* The halo is a ring scaled and faded on the compositor. Animating box-shadow
+   repainted on the main thread every frame, for as long as a dot is shown (the
+   cache dots breathe for up to an hour). */
+.conv-pulse::after,
+.conv-cache-dot::after,
+.ks-dot.warm::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: inherit;
+  animation: dot-ring 2.4s ease-in-out infinite;
+  pointer-events: none;
+}
+.conv-pulse::after { animation-duration: 1.5s; }
+@keyframes dot-ring {
+  0%, 100% { transform: scale(1); opacity: .5; }
+  50% { transform: scale(2.3); opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .conv-pulse, .conv-cache-dot, .ks-dot.warm { animation: none; }
+  .conv-pulse::after, .conv-cache-dot::after, .ks-dot.warm::after { animation: none; opacity: 0; }
 }
 
 /* ── Reasoning / thinking-mode picker (flat toolbar button + popover) ──────── */
@@ -5823,196 +5775,6 @@ onUnmounted(() => {
   font-size: 11px;
   font-weight: 650;
   white-space: nowrap;
-}
-
-.paper-picker-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 9500;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(15, 23, 42, 0.22);
-}
-.paper-picker-dialog {
-  width: min(520px, calc(100vw - 40px));
-  /* Fixed, not max-height: with max-height the box sizes to its content, so
-     switching from 未添加 (hundreds) to 已添加 (a handful) collapsed the whole
-     dialog. The list inside scrolls, so the frame has no reason to move. */
-  height: min(620px, calc(100vh - 80px));
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border: 1px solid var(--border-default);
-  border-radius: 14px;
-  background: var(--bg-primary);
-  box-shadow: 0 24px 70px rgba(15, 23, 42, 0.22);
-}
-.paper-picker-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 16px 10px;
-}
-.paper-picker-title {
-  font-size: 14px;
-  font-weight: 650;
-  color: var(--text-primary);
-}
-.paper-picker-close {
-  width: 26px;
-  height: 26px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--radius-md);
-  color: var(--text-tertiary);
-}
-.paper-picker-close:hover { background: var(--bg-hover); color: var(--text-primary); }
-.paper-picker-search {
-  margin: 0 16px 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  background: var(--bg-secondary);
-  color: var(--text-primary);
-  font-size: 13px;
-}
-.paper-picker-search:focus {
-  outline: none;
-  border-color: var(--accent);
-  background: var(--bg-primary);
-}
-.paper-picker-list {
-  /* flex:1 so a short list still fills the fixed-height dialog instead of
-     leaving the scroll area collapsed at the top. */
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 0 8px 12px;
-}
-.paper-picker-empty {
-  padding: 24px;
-  color: var(--text-tertiary);
-  font-size: 13px;
-  text-align: center;
-}
-/* Chosen vs. unchosen as tabs — one list on screen at a time. */
-.paper-picker-tabs {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin: 0 16px 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.paper-picker-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border: none;
-  border-radius: var(--radius-md);
-  background: none;
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 550;
-  cursor: pointer;
-  transition: background .12s ease, color .12s ease;
-}
-.paper-picker-tab:hover { background: var(--bg-hover); }
-.paper-picker-tab.active {
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--accent);
-}
-.paper-picker-tab-count {
-  padding: 0 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
-  font-size: 11px;
-  font-weight: 500;
-}
-.paper-picker-tab.active .paper-picker-tab-count {
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
-}
-.paper-picker-clear {
-  margin-left: auto;
-  border: none;
-  background: none;
-  padding: 4px 6px;
-  font-size: 11.5px;
-  color: var(--text-tertiary);
-  cursor: pointer;
-}
-.paper-picker-clear:hover { color: #dc2626; }
-.paper-picker-stale {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 4px 2px 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--bg-secondary);
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.5;
-}
-.paper-picker-stale span { flex: 1; min-width: 0; }
-.paper-picker-stale-btn {
-  flex-shrink: 0;
-  border: none;
-  background: none;
-  padding: 2px 4px;
-  font-size: 12px;
-  color: var(--accent);
-  cursor: pointer;
-}
-.paper-picker-stale-btn:hover { text-decoration: underline; }
-.paper-picker-item {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  width: 100%;
-  padding: 10px 78px 10px 10px;
-  border-radius: var(--radius-md);
-  text-align: left;
-  color: var(--text-primary);
-}
-.paper-picker-item:hover { background: var(--bg-hover); }
-/* At the pin cap the 未固定 rows cannot be pinned. They stay readable (see
-   below); the cursor, and the notice above the list, say why a click does
-   nothing. */
-.paper-picker-item.is-capped { cursor: not-allowed; }
-.paper-picker-item.is-capped:hover { background: none; }
-.paper-picker-limit {
-  margin: 4px 2px 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--bg-secondary);
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.5;
-}
-/* No dimmed "already added" state any more — the 已添加 tab is what says so, and
-   greying a whole tab's worth of rows only made them hard to read. */
-.paper-picker-item-title {
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.35;
-}
-.paper-picker-item-meta {
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-.paper-picker-badge {
-  position: absolute;
-  right: 10px;
-  top: 50%;
-  transform: translateY(-50%);
-  font-size: 11px;
-  color: var(--accent);
-  font-weight: 650;
 }
 
 /* ── No-AI hint ──────────────────────────────────────────────────────────── */

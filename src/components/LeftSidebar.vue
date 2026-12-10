@@ -15,7 +15,7 @@ import CollectionShortcut from './CollectionShortcut.vue'
 import type { CanvasIndexEntry, Collection, NavItem } from '../types'
 import { updateStore } from '../stores/update'
 import { filterRecentlyRead, recentPapersVersion } from '../utils/recentPapers'
-import { ensureFluentIcons, fluentReady, fluentEmojiList, type FluentEmojiEntry } from '../utils/fluentEmoji'
+import { ensureFluentIcons, fluentReady, fluentIconFor, fluentEmojiList, type FluentEmojiEntry } from '../utils/fluentEmoji'
 import { libraries as snippetLibraries, snippets as allSnippets, createLibrary as createSnippetLibrary, deleteLibrary as deleteSnippetLibrary, renameLibrary as renameSnippetLibrary, loadAll as reloadSnippets } from '../stores/snippetLibrary'
 import { lists as writingLists, activeListId as writingActiveListId, loadLists as loadWritingLists, createList as createWritingList, renameList as renameWritingList, deleteList as deleteWritingList } from '../stores/writing'
 
@@ -865,6 +865,8 @@ const collectionDragOverId = ref<string | null>(null)
 const collectionRootDragOver = ref(false)
 const collectionDragGhost = ref<Collection | null>(null)
 const collectionDragGhostPos = ref({ x: 0, y: 0 })
+const dragGhostEmoji = computed(() => collectionDragGhost.value?.emoji?.trim() || '📚')
+const dragGhostEmojiIcon = computed(() => fluentReady.value ? fluentIconFor(dragGhostEmoji.value) : null)
 let collectionDragCleanup: (() => void) | null = null
 
 function onPaperDragOver(e: Event) {
@@ -1519,7 +1521,11 @@ onUnmounted(() => {
         class="collection-drag-ghost"
         :style="{ left: `${collectionDragGhostPos.x}px`, top: `${collectionDragGhostPos.y}px` }"
       >
-        <span>{{ collectionDragGhost.emoji?.trim() || '📚' }}</span>
+        <!-- Icons only on top-level collections, as in the tree itself. -->
+        <span v-if="!collectionDragGhost.parent_id" class="collection-drag-ghost-icon" aria-hidden="true">
+          <Icon v-if="dragGhostEmojiIcon" :icon="dragGhostEmojiIcon" width="15" height="15" />
+          <template v-else>{{ dragGhostEmoji }}</template>
+        </span>
         <span>{{ collectionDragGhost.name }}</span>
       </div>
     </Teleport>
@@ -2077,6 +2083,14 @@ onUnmounted(() => {
 .collection-drag-ghost span:last-child {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.collection-drag-ghost-icon {
+  width: 15px;
+  height: 17px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .new-coll-row { padding: 3px 6px 3px 12px; }

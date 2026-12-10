@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { ref, computed, reactive } from 'vue'
+import { ref, computed, reactive, watch, nextTick } from 'vue'
 import { createPinia, defineStore } from 'pinia'
 import ts from 'typescript'
 
@@ -195,11 +195,31 @@ test('recommendations wait for an asynchronous duplicate choice and stay in plac
   assert.equal(failed.papers.value.length, 1)
 })
 
+// The view's list order and selection-follow watcher, evaluated from ArxivView.vue
+// over a score-sorted inbox (the default sort) without mounting the component.
+function listSelection(store, selectedId, collapsedDates = ref(new Set())) {
+  const exprText = needle => {
+    const node = viewAst.statements.find(n => ts.isExpressionStatement(n) && n.getText(viewAst).includes(needle))
+    assert.ok(node, `Statement containing ${needle} exists`)
+    return node.getText(viewAst)
+  }
+  const filteredPapers = computed(() => [...store.papers].sort((a, b) => b.relevance_score - a.relevance_score))
+  return evaluate([
+    functionText(viewAst, 'paperDisplayDate'),
+    variableText(viewAst, 'papersByDate'),
+    variableText(viewAst, 'displayedPapers'),
+    functionText(viewAst, 'successorOf'),
+    exprText('displayedPapers.value] as const'),
+    'return { displayedPapers, successorOf };',
+  ].join('\n'), { computed, watch, store, filteredPapers, selectedId, collapsedDates })
+}
+
 test('the direct add action refreshes the main window; canceled or failed imports restore selection', async () => {
   for (const outcome of ['success', 'canceled', 'failed']) {
     const selectedId = ref('a'), addingId = ref(null), events = [], messages = []
     const add = evaluate(`${functionText(viewAst, 'addToLibrary')}\nreturn addToLibrary;`, {
-      selectedId, addingId, filteredPapers: ref([{ arxiv_id: 'a' }, { arxiv_id: 'b' }]),
+      selectedId, addingId, displayedPapers: ref([{ arxiv_id: 'a', published: '2026-12-04' }, { arxiv_id: 'b', published: '2026-12-04' }]),
+      successorOf: listSelection({ papers: [] }, ref(null)).successorOf,
       setAddMessage: (...args) => messages.push(args), t: key => key,
       emitTo: async (...args) => events.push(args),
       store: { addToLibrary: async (...args) => {
@@ -217,6 +237,55 @@ test('the direct add action refreshes the main window; canceled or failed import
       assert.deepEqual(messages.at(-1), ['arxiv.addedToStaging', 3000])
     }
   }
+})
+
+const rec = (arxiv_id, published, relevance_score, extra = {}) =>
+  ({ arxiv_id, published, fetched_at: published, relevance_score, ...extra })
+
+test('removing the selected recommendation selects the next row in the list, not the top-scored paper', async () => {
+  const store = reactive({ papers: [
+    rec('old-in-library', '2026-11-20T00:00:00Z', 9, { in_library: true }),
+    rec('a', '2026-12-04T00:00:00Z', 7), rec('b', '2026-12-04T00:00:00Z', 7),
+    rec('c', '2026-12-04T00:00:00Z', 6), rec('d', '2026-12-03T00:00:00Z', 5),
+    rec('e', '2026-12-03T00:00:00Z', 4),
+  ] })
+  const selectedId = ref('b'), collapsedDates = ref(new Set())
+  const view = listSelection(store, selectedId, collapsedDates)
+  assert.deepEqual(view.displayedPapers.value.map(p => p.arxiv_id), ['a', 'b', 'c', 'd', 'e', 'old-in-library'])
+  const remove = async (...ids) => {
+    store.papers = store.papers.filter(p => !ids.includes(p.arxiv_id)).map(p => ({ ...p }))
+    await nextTick()
+  }
+  await remove('b')
+  assert.equal(selectedId.value, 'c')
+  await remove('c')  // last row of its date group: the next group's first row follows
+  assert.equal(selectedId.value, 'd')
+  await remove('a', 'd')  // batch delete including the selection
+  assert.equal(selectedId.value, 'e')
+  collapsedDates.value.add('2026-11-20')
+  await remove('e')  // nothing visible below: the nearest visible row above, else a collapsed one
+  assert.equal(selectedId.value, 'old-in-library')
+  await remove('old-in-library')
+  assert.equal(selectedId.value, null)
+})
+
+test('the last row falls back to the row above; hidden or cleared selections are kept', async () => {
+  const store = reactive({ papers: [
+    rec('a', '2026-12-04T00:00:00Z', 7), rec('b', '2026-12-04T00:00:00Z', 6),
+    rec('z', '2026-12-01T00:00:00Z', 9),
+  ] })
+  const selectedId = ref('z')
+  listSelection(store, selectedId)
+  store.papers = store.papers.filter(p => p.arxiv_id !== 'z')
+  await nextTick()
+  assert.equal(selectedId.value, 'b')
+  selectedId.value = null  // the user deselected; an unrelated list change does not refill it
+  store.papers[0].relevance_score = 1
+  await nextTick()
+  assert.equal(selectedId.value, null)
+  store.papers = [...store.papers]  // a reload refills it with the top visible row
+  await nextTick()
+  assert.equal(selectedId.value, 'b')
 })
 
 test('agent inbox changes reload recommendations, isolate libraries and discard stale refreshes', async () => {

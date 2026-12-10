@@ -328,19 +328,6 @@ function selectPaper(id: string) {
   }
 }
 
-// Keep the detail panel on a real paper after refreshes/imports remove rows.
-watch(() => store.papers, () => {
-  const papers = store.sortedPapers
-  const selectedExists = selectedId.value
-    ? store.papers.some(p => p.arxiv_id === selectedId.value)
-    : false
-  if (papers.length > 0 && (!selectedId.value || !selectedExists)) {
-    selectedId.value = papers[0]?.arxiv_id ?? null
-  } else if (papers.length === 0) {
-    selectedId.value = null
-  }
-}, { deep: false })
-
 function toggleSortMenu() {
   if (!showSortMenu.value && sortBtnRef.value) {
     showCalendar.value = false
@@ -393,11 +380,7 @@ async function addToLibrary(paper: ArxivPaper) {
   setAddMessage('')
 
   // Remember which paper to select next before the store removes the current one.
-  const list = filteredPapers.value
-  const idx = list.findIndex(p => p.arxiv_id === paper.arxiv_id)
-  const nextId = idx !== -1
-    ? (list[idx + 1]?.arxiv_id ?? list[idx - 1]?.arxiv_id ?? null)
-    : null
+  const nextId = successorOf(displayedPapers.value, paper.arxiv_id, p => p.arxiv_id !== paper.arxiv_id)
 
   // Switch selection before the store removes the paper so the watcher sees a valid selectedId.
   if (nextId) selectedId.value = nextId
@@ -563,15 +546,58 @@ interface ArxivPaperGroup {
 // into the same storage bucket, but the UI should reflect when the papers are from.
 // Selection state is computed once per group; the template can then render
 // thousands of rows without repeatedly scanning each date bucket.
-const groupedPapers = computed<ArxivPaperGroup[]>(() => {
+const papersByDate = computed<[string, ArxivPaper[]][]>(() => {
   const map = new Map<string, ArxivPaper[]>()
   for (const p of filteredPapers.value) {
     const date = paperDisplayDate(p)
     if (!map.has(date)) map.set(date, [])
     map.get(date)!.push(p)
   }
-  return [...map.entries()]
-    .sort(([a], [b]) => b.localeCompare(a))
+  return [...map.entries()].sort(([a], [b]) => b.localeCompare(a))
+})
+
+// The rows top to bottom, as the list shows them (collapsed groups included).
+const displayedPapers = computed(() => papersByDate.value.flatMap(([, papers]) => papers))
+
+// The row that takes a leaving paper's place: the next row below it, else the
+// nearest one above. Rows hidden in collapsed date groups are used only when no
+// visible row remains.
+function successorOf(
+  order: readonly ArxivPaper[],
+  id: string,
+  remains: (p: ArxivPaper) => boolean,
+): string | null {
+  const idx = order.findIndex(p => p.arxiv_id === id)
+  if (idx === -1) return null
+  const shown = (p: ArxivPaper) => remains(p) && !collapsedDates.value.has(paperDisplayDate(p))
+  for (const ok of [shown, remains]) {
+    for (let i = idx + 1; i < order.length; i++) if (ok(order[i])) return order[i].arxiv_id
+    for (let i = idx - 1; i >= 0; i--) if (ok(order[i])) return order[i].arxiv_id
+  }
+  return null
+}
+
+// Keep the detail panel on a real paper when rows leave the inbox (removed,
+// added to the library, filtered after analysis, deleted by the agent): the
+// selection moves to the row that took the old one's place in the list, never
+// back to the top of the whole inbox. A paper that is only hidden by a filter
+// stays selected; a selection the user cleared is refilled only by a reload.
+watch(
+  () => [store.papers, displayedPapers.value] as const,
+  ([papers, order], [prevPapers, prevOrder]) => {
+    const current = selectedId.value
+    if (current && papers.some(p => p.arxiv_id === current)) return
+    if (!current && papers === prevPapers) return
+    const listed = new Set(order.map(p => p.arxiv_id))
+    const next = current ? successorOf(prevOrder, current, p => listed.has(p.arxiv_id)) : null
+    selectedId.value = next
+      ?? (order.find(p => !collapsedDates.value.has(paperDisplayDate(p))) ?? order[0])?.arxiv_id
+      ?? null
+  },
+)
+
+const groupedPapers = computed<ArxivPaperGroup[]>(() => {
+  return papersByDate.value
     .map(([date, papers]) => {
       let selectedCount = 0
       for (const paper of papers) {
@@ -604,9 +630,6 @@ async function deleteGroup(group: ArxivPaperGroup) {
     await store.loadInbox()
     ids.forEach(id => selectedPaperIds.delete(id))
     activeSelectionDates.delete(group.date)
-    if (selectedId.value && !store.papers.find(p => p.arxiv_id === selectedId.value)) {
-      selectedId.value = null
-    }
   } catch (e) {
     console.error('delete_arxiv_papers by paper date failed:', e)
   } finally {
@@ -674,7 +697,6 @@ async function deleteSelected() {
     await store.loadInbox()
     ids.forEach(id => selectedPaperIds.delete(id))
     lastCheckedId.value = null
-    if (selectedId.value && ids.includes(selectedId.value)) selectedId.value = null
     deletingSelectedConfirm.value = false
   } catch (e) {
     console.error('delete_arxiv_papers failed:', e)
@@ -684,14 +706,14 @@ async function deleteSelected() {
 }
 
 // Remove a single "not interested" paper from the recommendation list. Reuses
-// the same backend command as the batch delete.
+// the same backend command as the batch delete. The selection watcher moves a
+// removed selection on to the next row.
 async function dismissPaper(arxivId: string) {
   closeArxivCtx()
   try {
     await invoke('delete_arxiv_papers', { arxivIds: [arxivId] })
     await store.loadInbox()
     selectedPaperIds.delete(arxivId)
-    if (selectedId.value === arxivId) selectedId.value = null
   } catch (e) {
     console.error('dismiss arxiv paper failed:', e)
   }

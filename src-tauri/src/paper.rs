@@ -32,14 +32,78 @@ fn note_file_path(root: &str, slug: &str, note_id: &str) -> Result<PathBuf, Stri
     Ok(notes_dir(root, slug).join(format!("{note_id}.md")))
 }
 
+/// Where each paper inside a collection was last found, per library. Without it
+/// every lookup of such a paper walked the whole `papers/` tree, and a library
+/// scan does several lookups per paper (status, notes, summary): with a thousand
+/// papers in collections that was millions of `stat`s per scan. Every full walk
+/// refreshes it, and an entry is used only after the folder is checked to still
+/// hold that paper, so moves and deletions simply fall back to a walk.
+type PaperDirCache =
+    std::sync::Mutex<std::collections::HashMap<String, std::collections::HashMap<String, PathBuf>>>;
+
+fn paper_dir_cache() -> &'static PaperDirCache {
+    static CACHE: std::sync::OnceLock<PaperDirCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn is_paper_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && path.join("meta.json").exists()
+}
+
+fn remember_paper_dirs(root: &str, dirs: &[(String, PathBuf)]) {
+    let mut cache = paper_dir_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let known = cache.entry(root.to_string()).or_default();
+    known.clear();
+    for (slug, path) in dirs {
+        // The walk's first match is the one `find_paper_dir` has always returned.
+        known.entry(slug.clone()).or_insert_with(|| path.clone());
+    }
+}
+
+/// The walk never enters a symlinked folder, so a remembered path must not pass
+/// through one either (a collection folder replaced by a link since it was seen).
+/// The paper folder itself is checked by `is_paper_folder`.
+fn collection_folders_are_real(base: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(base) else { return false };
+    let parts: Vec<_> = rel.components().collect();
+    let mut cur = base.to_path_buf();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return false;
+        }
+        cur.push(part);
+        let real_dir = std::fs::symlink_metadata(&cur)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        if !real_dir {
+            return false;
+        }
+    }
+    true
+}
+
+fn cached_paper_dir(root: &str, slug: &str) -> Option<PathBuf> {
+    let path = paper_dir_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(root)?
+        .get(slug)?
+        .clone();
+    let same_slug = path.file_name().and_then(|n| n.to_str()) == Some(slug);
+    let base = papers_dir(root);
+    (same_slug && collection_folders_are_real(&base, &path) && is_paper_folder(&path)).then_some(path)
+}
+
 pub fn find_paper_dir(root: &str, slug: &str) -> Option<PathBuf> {
     validate_slug(slug).ok()?;
     let direct = papers_dir(root).join(slug);
-    let direct_is_real_dir = std::fs::symlink_metadata(&direct)
-        .ok()
-        .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink());
-    if direct_is_real_dir && direct.join("meta.json").exists() {
+    if is_paper_folder(&direct) {
         return Some(direct);
+    }
+    if let Some(path) = cached_paper_dir(root, slug) {
+        return Some(path);
     }
 
     list_paper_dirs(root)
@@ -62,6 +126,7 @@ pub fn list_paper_dirs(root: &str) -> Result<Vec<(String, PathBuf)>, String> {
         return Ok(out);
     }
     collect_paper_dirs(&base, &mut out)?;
+    remember_paper_dirs(root, &out);
     Ok(out)
 }
 
@@ -1355,5 +1420,66 @@ mod notes_lifecycle_tests {
         assert!(delete_note(&lib.0, "paper", &note.id).is_err());
         assert_eq!(get_note(&lib.0, "paper", &note.id), "Body");
         assert_eq!(std::fs::read_dir(&external).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod paper_dir_cache_tests {
+    use super::*;
+
+    struct Library(PathBuf);
+    impl Drop for Library {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    fn paper(root: &Path, at: &str) -> PathBuf {
+        let dir = root.join("papers").join(at);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meta.json"), "{}").unwrap();
+        dir
+    }
+
+    #[test]
+    fn papers_inside_collections_are_found_after_moves_and_forgotten_once_deleted() {
+        let lib = Library(std::env::temp_dir().join(format!("argus-dir-cache-{}", uuid::Uuid::new_v4())));
+        let root = lib.0.to_str().unwrap();
+        let first = paper(&lib.0, "ml/vision/p1");
+        paper(&lib.0, "ml/p2");
+        assert_eq!(find_paper_dir(root, "p1"), Some(first.clone()));
+        // Served from the cache now; still the same folder.
+        assert_eq!(find_paper_dir(root, "p1"), Some(first.clone()));
+
+        // Moved to another collection: the stale entry is noticed and replaced.
+        std::fs::create_dir_all(lib.0.join("papers/nlp")).unwrap();
+        let moved = lib.0.join("papers/nlp/p1");
+        std::fs::rename(&first, &moved).unwrap();
+        assert_eq!(find_paper_dir(root, "p1"), Some(moved.clone()));
+
+        // A folder left behind without its meta.json no longer counts.
+        std::fs::remove_file(moved.join("meta.json")).unwrap();
+        assert_eq!(find_paper_dir(root, "p1"), None);
+        assert_eq!(find_paper_dir(root, "p2"), Some(lib.0.join("papers/ml/p2")));
+
+        // Moved back out of its collection: the direct folder wins.
+        let direct = paper(&lib.0, "p2");
+        assert_eq!(find_paper_dir(root, "p2"), Some(direct));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_collection_folder_replaced_by_a_link_is_not_followed_from_the_cache() {
+        let lib = Library(std::env::temp_dir().join(format!("argus-dir-cache-{}", uuid::Uuid::new_v4())));
+        let root = lib.0.to_str().unwrap();
+        let first = paper(&lib.0, "ml/p1");
+        assert_eq!(find_paper_dir(root, "p1"), Some(first.clone()));
+
+        // `ml` becomes a link to a folder elsewhere that holds a p1 of its own.
+        let elsewhere = lib.0.join("outside");
+        std::fs::create_dir_all(elsewhere.join("p1")).unwrap();
+        std::fs::write(elsewhere.join("p1/meta.json"), "{}").unwrap();
+        std::fs::remove_dir_all(lib.0.join("papers/ml")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, lib.0.join("papers/ml")).unwrap();
+
+        // Neither the cache nor the walk goes through the link.
+        assert_eq!(find_paper_dir(root, "p1"), None);
     }
 }

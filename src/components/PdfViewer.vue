@@ -83,6 +83,7 @@ import { groupHighlights, groupAppearance, indexGroups } from '../utils/highligh
 import { notePopupStyle, clampNotePopupPos, startNotePopupResize, forgetNotePopupSize } from '../utils/notePopup'
 import { popupShift, selectionPopupAnchor } from '../utils/popupFit'
 import { fluentIconFor, fluentReady } from '../utils/fluentEmoji'
+import { captureTabSnapshot, drawViewportSnapshot, registerTabSnapshotSource } from '../utils/tabSnapshots'
 import type { Highlight, Rect, PaperSections } from '../types'
 // The legacy build includes its own Promise.withResolvers polyfill, so the worker
 // runs correctly on Ventura (WebKit < 17.4) without a custom wrapper.
@@ -403,10 +404,17 @@ const SCROLL_THUMB_INSET = 4
 const SCROLL_THUMB_MIN_SIZE = 32
 const SCROLL_THUMB_HIDE_DELAY = 650
 
-const scrollThumbs = ref({
+// Only whether each thumb exists is reactive. Its size and position change on
+// every scroll event and are written straight to the element: going through the
+// template re-rendered the whole viewer, page list included, per event.
+type ScrollThumb = { visible: boolean; size: number; offset: number }
+const scrollThumbVisible = ref({ vertical: false, horizontal: false })
+let scrollThumbs: { vertical: ScrollThumb; horizontal: ScrollThumb } = {
   vertical: { visible: false, size: 0, offset: 0 },
   horizontal: { visible: false, size: 0, offset: 0 },
-})
+}
+let scrollThumbY: HTMLElement | null = null
+let scrollThumbX: HTMLElement | null = null
 const scrollThumbsActive = ref(false)
 let scrollThumbHideTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -793,6 +801,9 @@ function addGlobalListeners() {
   installSelectionListeners()
   window.addEventListener('mouseup', onWindowMouseUp)
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('keydown', onZoomModifierKey)
+  window.addEventListener('keyup', onZoomModifierKey)
+  window.addEventListener('blur', releaseZoomModifier)
   window.addEventListener('mousedown', onWindowMouseDown)
   document.addEventListener('copy', onCopySelection)
   window.addEventListener('argus-snippet-highlight', onSnippetHighlight)
@@ -803,6 +814,10 @@ function removeGlobalListeners() {
   teardownSelectionListeners()
   window.removeEventListener('mouseup', onWindowMouseUp)
   window.removeEventListener('keydown', onKeyDown)
+  window.removeEventListener('keydown', onZoomModifierKey)
+  window.removeEventListener('keyup', onZoomModifierKey)
+  window.removeEventListener('blur', releaseZoomModifier)
+  releaseZoomModifier()
   window.removeEventListener('mousedown', onWindowMouseDown)
   document.removeEventListener('copy', onCopySelection)
   window.removeEventListener('argus-snippet-highlight', onSnippetHighlight)
@@ -860,8 +875,18 @@ let _savedScrollTop: number | null = null
 // scrolled, so the reading position saved on disk is applied when the tab is first shown.
 let restorePending = false
 
+// Tab overview thumbnail: what the reader sees on this tab, drawn from the page
+// bitmaps already on screen (see utils/tabSnapshots). A hidden viewer yields none.
+const unregisterTabSnapshot = registerTabSnapshotSource(props.slug, width => {
+  const c = containerRef.value
+  return c ? drawViewportSnapshot(c, { paper: '.page-wrapper', bitmap: '.pdf-canvas' }, width) : null
+})
+
+// The library this tab was last shown in (see the snapshot below).
+let shownInRoot = library.currentPath
 watch(isActiveTab, (active) => {
   if (active) {
+    shownInRoot = library.currentPath
     addGlobalListeners()
     void showViewer()
   } else {
@@ -873,6 +898,10 @@ watch(isActiveTab, (active) => {
       // A scroll the reader made in this very tick has not produced its event yet, and the event
       // that does arrive once the container is hidden is ignored: this is the position.
       trackedScrollTop = _savedScrollTop
+      // Still laid out in this flush: keep what the reader leaves on screen for the overview —
+      // under the library it was opened in. A library switch has already changed the root by
+      // the time the new library's tabs replace this one.
+      if (c.clientHeight > 0 && shownInRoot === library.currentPath) void captureTabSnapshot(shownInRoot, props.slug)
     }
     removeGlobalListeners()
     hideJumpHint() // don't let it reappear when this tab comes back
@@ -918,7 +947,11 @@ async function showViewer() {
 // Fires when the tab is closed (removed from the open-tabs list) — the PDF is
 // fully released here.
 onUnmounted(() => {
+  wheelEl?.removeEventListener('wheel', onPassiveWheel)
+  wheelBlockingEl?.removeEventListener('wheel', onWheel)
+  wheelEl = wheelBlockingEl = null
   if (speech.isReadingPaper(props.slug)) speech.stop()
+  unregisterTabSnapshot()
   removeGlobalListeners()
   teardownRenderScheduling()
   dprQuery?.removeEventListener('change', onDevicePixelRatioChange)
@@ -2887,15 +2920,38 @@ function measureScrollThumb(clientSize: number, scrollSize: number, scrollOffset
 function updateScrollThumbs() {
   const el = containerRef.value
   if (!el) return
-  scrollThumbs.value = {
-    vertical: measureScrollThumb(el.clientHeight, el.scrollHeight, el.scrollTop),
-    horizontal: measureScrollThumb(el.clientWidth, el.scrollWidth, el.scrollLeft),
+  const vertical = measureScrollThumb(el.clientHeight, el.scrollHeight, el.scrollTop)
+  const horizontal = measureScrollThumb(el.clientWidth, el.scrollWidth, el.scrollLeft)
+  const unchanged = (a: ScrollThumb, b: ScrollThumb) => a.visible === b.visible && a.size === b.size && a.offset === b.offset
+  if (unchanged(vertical, scrollThumbs.vertical) && unchanged(horizontal, scrollThumbs.horizontal)) return
+  scrollThumbs = { vertical, horizontal }
+  if (scrollThumbVisible.value.vertical !== vertical.visible || scrollThumbVisible.value.horizontal !== horizontal.visible) {
+    scrollThumbVisible.value = { vertical: vertical.visible, horizontal: horizontal.visible }
   }
+  paintScrollThumbs()
+}
+
+function paintScrollThumbs() {
+  if (scrollThumbY) {
+    scrollThumbY.style.height = `${scrollThumbs.vertical.size}px`
+    scrollThumbY.style.transform = `translateY(${scrollThumbs.vertical.offset}px)`
+  }
+  if (scrollThumbX) {
+    scrollThumbX.style.width = `${scrollThumbs.horizontal.size}px`
+    scrollThumbX.style.transform = `translateX(${scrollThumbs.horizontal.offset}px)`
+  }
+}
+
+function setScrollThumbElement(axis: 'v' | 'h', el: unknown) {
+  const element = el instanceof HTMLElement ? el : null
+  if (axis === 'v') scrollThumbY = element
+  else scrollThumbX = element
+  if (element) paintScrollThumbs()
 }
 
 function showScrollThumbs() {
   updateScrollThumbs()
-  const hasScrollableAxis = scrollThumbs.value.vertical.visible || scrollThumbs.value.horizontal.visible
+  const hasScrollableAxis = scrollThumbs.vertical.visible || scrollThumbs.horizontal.visible
   scrollThumbsActive.value = hasScrollableAxis
   if (scrollThumbHideTimer) clearTimeout(scrollThumbHideTimer)
   // Don't auto-hide while the user is dragging a thumb.
@@ -2919,12 +2975,12 @@ function onThumbPointerDown(axis: 'v' | 'h', e: PointerEvent) {
   let ratio = 0
   if (axis === 'v') {
     const track = el.clientHeight - SCROLL_THUMB_INSET * 2
-    const denom = track - scrollThumbs.value.vertical.size
+    const denom = track - scrollThumbs.vertical.size
     ratio = denom > 0 ? (el.scrollHeight - el.clientHeight) / denom : 0
     thumbDrag = { axis, startPos: e.clientY, startScroll: el.scrollTop, ratio }
   } else {
     const track = el.clientWidth - SCROLL_THUMB_INSET * 2
-    const denom = track - scrollThumbs.value.horizontal.size
+    const denom = track - scrollThumbs.horizontal.size
     ratio = denom > 0 ? (el.scrollWidth - el.clientWidth) / denom : 0
     thumbDrag = { axis, startPos: e.clientX, startScroll: el.scrollLeft, ratio }
   }
@@ -3339,9 +3395,61 @@ function onKeyDown(e: KeyboardEvent) {
   }
 }
 
-function onWheel(e: WheelEvent) {
+// ── Wheel zoom without blocking scrolling ─────────────────────────────────────
+// A non-passive wheel listener makes WebKit hold the first wheel event of every
+// scroll gesture until the main thread answers, so scrolling waited on page
+// rendering. Only ⌘/Ctrl+wheel (zoom) needs preventDefault. On macOS a trackpad
+// pinch arrives as gesture events (below), so the cancelling listener is
+// attached only while ⌘ or Ctrl is held. Elsewhere a pinch is ctrl+wheel with
+// no key press, so it stays attached.
+const WHEEL_ALWAYS_BLOCKING = !/Mac/i.test(navigator.platform || navigator.userAgent)
+let wheelEl: HTMLElement | null = null
+let wheelBlockingEl: HTMLElement | null = null
+let zoomModifierHeld = false
+function syncWheelListeners() {
+  const want = wheelEl && (WHEEL_ALWAYS_BLOCKING || zoomModifierHeld) ? wheelEl : null
+  if (want === wheelBlockingEl) return
+  wheelBlockingEl?.removeEventListener('wheel', onWheel)
+  want?.addEventListener('wheel', onWheel, { passive: false })
+  wheelBlockingEl = want
+}
+function onZoomModifierKey(e: KeyboardEvent) {
+  const held = e.metaKey || e.ctrlKey
+  if (held !== zoomModifierHeld) { zoomModifierHeld = held; syncWheelListeners() }
+}
+function releaseZoomModifier() {
+  if (zoomModifierHeld) { zoomModifierHeld = false; syncWheelListeners() }
+}
+/** ⌘/Ctrl held without a key event reaching this viewer (pressed while another
+ *  window or tab had focus, or the window refocused with it down): zoom on this
+ *  notch, which can no longer be cancelled, and arm the cancelling listener so
+ *  the next notches only zoom. A wheel without the key disarms it again, since
+ *  an unfocused window gets no keyup either. */
+function onPassiveWheel(e: WheelEvent) {
+  if (wheelBlockingEl) return
   if (!e.metaKey && !e.ctrlKey) return
-  e.preventDefault()
+  zoomModifierHeld = true
+  syncWheelListeners()
+  zoomFromWheel(e, false)
+}
+watch(containerRef, (el, old) => {
+  old?.removeEventListener('wheel', onPassiveWheel)
+  el?.addEventListener('wheel', onPassiveWheel, { passive: true })
+  wheelEl = el
+  syncWheelListeners()
+})
+
+function onWheel(e: WheelEvent) {
+  if (!WHEEL_ALWAYS_BLOCKING && !e.metaKey && !e.ctrlKey) {
+    releaseZoomModifier()
+    return
+  }
+  zoomFromWheel(e, true)
+}
+
+function zoomFromWheel(e: WheelEvent, cancel: boolean) {
+  if (!e.metaKey && !e.ctrlKey) return
+  if (cancel) e.preventDefault()
 
   const container = containerRef.value
   if (!container) {
@@ -3918,7 +4026,6 @@ function triggerInitialRender() {
         class="pdf-container"
         @scroll.passive="onScroll"
         @click="hlNotePopup = null; hlColorPopup = null"
-        @wheel="onWheel"
         @gesturestart="onGestureStart"
         @gesturechange="onGestureChange"
         @gestureend="onGestureEnd"
@@ -3940,23 +4047,17 @@ function triggerInitialRender() {
       </div>
 
       <div
-        v-if="scrollThumbs.vertical.visible"
+        v-if="scrollThumbVisible.vertical"
+        :ref="el => setScrollThumbElement('v', el)"
         class="pdf-scroll-thumb pdf-scroll-thumb-y"
         :class="{ visible: scrollThumbsActive }"
-        :style="{
-          height: `${scrollThumbs.vertical.size}px`,
-          transform: `translateY(${scrollThumbs.vertical.offset}px)`,
-        }"
         @pointerdown="onThumbPointerDown('v', $event)"
       />
       <div
-        v-if="scrollThumbs.horizontal.visible"
+        v-if="scrollThumbVisible.horizontal"
+        :ref="el => setScrollThumbElement('h', el)"
         class="pdf-scroll-thumb pdf-scroll-thumb-x"
         :class="{ visible: scrollThumbsActive }"
-        :style="{
-          width: `${scrollThumbs.horizontal.size}px`,
-          transform: `translateX(${scrollThumbs.horizontal.offset}px)`,
-        }"
         @pointerdown="onThumbPointerDown('h', $event)"
       />
 

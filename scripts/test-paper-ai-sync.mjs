@@ -19,6 +19,9 @@ const { isGuidedReadingPrompt } = await import('data:text/javascript;base64,' + 
 const { legacyChatRun } = await import('data:text/javascript;base64,' + Buffer.from(transpile(
   await readFile(new URL('../src/utils/chatRunStats.ts', import.meta.url), 'utf8'),
 )).toString('base64'))
+const { writesForConversation, withoutWrite } = await import('data:text/javascript;base64,' + Buffer.from(transpile(
+  await readFile(new URL('../src/utils/writeApprovals.ts', import.meta.url), 'utf8'),
+)).toString('base64'))
 
 const source = await readFile(new URL('../src/components/tabs/AiTab.vue', import.meta.url), 'utf8')
 const ast = ts.createSourceFile('AiTab.ts', source.slice(source.indexOf('>') + 1, source.indexOf('</script>')), ts.ScriptTarget.Latest, true)
@@ -46,11 +49,13 @@ const createView = new Function('env', transpile(`
     streamRenderLast, streamRenderCost, paperSaves, backgroundSaves, sessions, knownConvIds,
     input, editingNodeId, showHistory, textareaEl, nextTick, scrollToBottom, revealBranch,
     invoke, paperAiSync, crypto, persistableServerToolTrace, saveLegacyActiveHistory,
-    flattenConversation, reconcilePaperAiConversations, translatePaperAiClocks, isGuidedReadingPrompt, legacyChatRun, t, messageQueue } = env;
+    flattenConversation, reconcilePaperAiConversations, translatePaperAiClocks, isGuidedReadingPrompt, legacyChatRun, t, messageQueue,
+    writesForConversation, withoutWrite } = env;
   let syncLibraryRoot = env.root, syncDisposed = false;
   let syncRefresh = null, syncRefreshPending = false;
   let selectionRevision = 0, initialSyncSelectionRevision = null;
-  const currentWrite = { get value() { return pendingWrites.value[0] ?? null; } };
+  // As in AiTab: only the open conversation's own requests are shown and answered.
+  const currentWrite = { get value() { return writesForConversation(pendingWrites.value, activeConversation.value?.id)[0] ?? null; } };
   ${constants}
   ${functions}
   return {
@@ -111,6 +116,7 @@ function bus(initial = [conversation()]) {
       pausedScopes, messageQueue: { pause: scope => pausedScopes.add(scope) },
       persistableServerToolTrace: trace => trace, saveLegacyActiveHistory: async () => {}, flattenConversation: () => [],
       reconcilePaperAiConversations, translatePaperAiClocks, isGuidedReadingPrompt, legacyChatRun,
+      writesForConversation, withoutWrite,
       t: key => key === 'guidedReading.title' ? 'AI 领读' : key,
     }
     let readGate = null
@@ -217,7 +223,7 @@ test('approval status joins and clears across paper windows without mirroring ap
   const b = bus(); t.after(b.dispose)
   const owner = await b.view('popup')
   const answer = owner.own()
-  const pending = id => ({ requestId: id, answerId: answer.id, preview: { tool: 'create_paper_note' } })
+  const pending = id => ({ requestId: id, answerId: answer.id, convId: owner.activeConversation.value.id, preview: { tool: 'create_paper_note' } })
   owner.pendingWrites.value = [pending('first'), pending('second')]
   const mirror = await b.view('sidebar')
   await mirror.client.send({ kind: 'request', root: 'root-a', slug: 'paper' })

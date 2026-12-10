@@ -93,8 +93,18 @@ watch(sortedHighlights, rows => {
 
 // Same markdown + $TeX$ rendering as the reader's note popup, so a formula reads
 // the same on both sides instead of showing raw source here.
+// The list re-renders on every keystroke in a note editor and on focus reloads;
+// re-parsing every note (Markdown + KaTeX + sanitising) each time made typing lag
+// on papers with many annotated highlights.
+const noteHtmlCache = new Map<string, string>()
 function noteHtml(note: string): string {
-  return renderMarkdown(note)
+  let html = noteHtmlCache.get(note)
+  if (html === undefined) {
+    if (noteHtmlCache.size >= 500) noteHtmlCache.clear()
+    html = renderMarkdown(note)
+    noteHtmlCache.set(note, html)
+  }
+  return html
 }
 
 function colorStyle(color: string, alpha = 0.35): string {

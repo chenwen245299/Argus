@@ -1,22 +1,31 @@
 <script setup lang="ts">
 import { computed, ref, nextTick, useId, watch, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { contextPercent, type ContextUsage } from '../utils/chatContext'
-const props = defineProps<{ usage: ContextUsage | null; busy: boolean; compacting: boolean; error?: string; notice?: string; label?: string }>()
+import { contextPercent, withContextDraft, type ContextUsage } from '../utils/chatContext'
+import type { Attachment } from '../utils/attachments'
+// `draft` is a getter rather than a value: reading the composer's text here
+// keeps typing from re-rendering the whole chat that hosts the meter.
+const props = defineProps<{ usage: ContextUsage | null; draft?: () => { text: string; attachments?: Attachment[] }; busy: boolean; compacting: boolean; error?: string; notice?: string; label?: string }>()
+const shown = computed(() => {
+  const usage = props.usage
+  if (!usage || !props.draft) return usage
+  const draft = props.draft()
+  return withContextDraft(usage, draft.text, draft.attachments ?? [])
+})
 const emit = defineEmits<{ compact: []; inspect: [] }>()
 const { t } = useI18n()
 const root = ref<HTMLElement | null>(null), panel = ref<HTMLElement | null>(null)
 const hovered = ref(false)
 const detailId = useId()
 const position = ref({ left: '0px', top: '0px', visibility: 'hidden' as 'hidden' | 'visible' })
-const open = computed(() => !!props.usage && hovered.value)
-const canCompact = computed(() => !!props.usage?.canCompact && !props.busy)
-const percent = computed(() => props.usage ? contextPercent(props.usage) : 0)
+const open = computed(() => !!shown.value && hovered.value)
+const canCompact = computed(() => !!shown.value?.canCompact && !props.busy)
+const percent = computed(() => shown.value ? contextPercent(shown.value) : 0)
 const circumference = 2 * Math.PI * 5.5
-const rows = computed(() => props.usage ? [
-  { key: 'system', tokens: props.usage.systemTokens },
-  { key: 'tools', tokens: props.usage.toolsTokens },
-  { key: 'messages', tokens: props.usage.messageTokens },
+const rows = computed(() => shown.value ? [
+  { key: 'system', tokens: shown.value.systemTokens },
+  { key: 'tools', tokens: shown.value.toolsTokens },
+  { key: 'messages', tokens: shown.value.messageTokens },
 ] : [])
 const total = computed(() => rows.value.reduce((n, row) => n + row.tokens, 0))
 const fmt = (n: number) => Math.round(n).toLocaleString()
@@ -51,7 +60,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <span v-if="usage" ref="root" class="context-meter" @mouseenter="enter" @mouseleave="leave" @focusin="enter" @focusout="leave">
+  <span v-if="shown" ref="root" class="context-meter" @mouseenter="enter" @mouseleave="leave" @focusin="enter" @focusout="leave">
     <button type="button" class="context-trigger" :class="{ warning: percent >= 80, compacting }"
       :aria-label="`${label ? label + '，' : ''}${t('chatContext.usedPercent', { percent })}，${t(compacting ? 'chatContext.compacting' : 'chatContext.compact')}`"
       :aria-disabled="!canCompact" :aria-describedby="open ? detailId : undefined" @click="compact">
@@ -67,11 +76,11 @@ onUnmounted(() => {
       <div v-if="open" :id="detailId" ref="panel" class="context-panel" :style="position" role="tooltip"
         :aria-label="t('chatContext.title')" @mouseenter="enter" @mouseleave="leave" @focusin="enter" @focusout="leave">
         <div class="context-heading"><strong>{{ label || t('chatContext.title') }}</strong><span>{{ t('chatContext.usedPercent', { percent }) }}</span></div>
-        <div class="context-total" :title="[usage.capacityEstimated ? t('chatContext.assumedCapacity') : '', usage.mediaEstimated ? t('chatContext.mediaEstimate') : ''].filter(Boolean).join('\n')">{{ usage.estimated ? '~' : '' }}{{ fmt(usage.usedTokens) }} / {{ usage.capacityEstimated ? '~' : '' }}{{ fmt(usage.contextWindow) }} tokens</div>
+        <div class="context-total" :title="[shown.capacityEstimated ? t('chatContext.assumedCapacity') : '', shown.mediaEstimated ? t('chatContext.mediaEstimate') : ''].filter(Boolean).join('\n')">{{ shown.estimated ? '~' : '' }}{{ fmt(shown.usedTokens) }} / {{ shown.capacityEstimated ? '~' : '' }}{{ fmt(shown.contextWindow) }} tokens</div>
         <div class="context-bar"><span v-for="row in rows" :key="row.key" :class="row.key"
           :style="{ width: `${total ? percent * row.tokens / total : 0}%` }" /></div>
         <dl class="context-rows">
-          <div><dt>{{ t('chatContext.remaining') }}</dt><dd>~{{ fmt(usage.remainingTokens) }}</dd></div>
+          <div><dt>{{ t('chatContext.remaining') }}</dt><dd>~{{ fmt(shown.remainingTokens) }}</dd></div>
           <div v-for="row in rows" :key="row.key"><dt><i :class="row.key" />{{ t(`chatContext.${row.key}`) }}</dt><dd>~{{ fmt(row.tokens) }}</dd></div>
         </dl>
         <p v-if="error" class="context-error" role="alert">{{ error }}</p>

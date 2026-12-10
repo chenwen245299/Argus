@@ -54,29 +54,26 @@ pub async fn open_library(
     // simply didn't get renamed (e.g. the app closed, or metadata fetch failed
     // before `rename_paper_folder` ran) still holds the user's PDF and notes, so
     // it must be preserved rather than deleted.
-    let papers_dir = std::path::Path::new(&root).join("papers");
-    if let Ok(entries) = std::fs::read_dir(&papers_dir) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if name.starts_with("importing_") && !entry.path().join("meta.json").exists() {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
-    }
+    remove_interrupted_imports(&root);
 
-    {
+    let changed = {
         let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+        let changed = guard.as_deref() != Some(root.as_str());
         *guard = Some(root.clone());
-    }
+        changed
+    };
 
     persist_library_path(&app, &root);
     security_bookmark::persist_library_bookmark(&app, &root);
 
     // Notify secondary windows (e.g. the "智能问答" library-chat window) that the
     // active library changed, so they can reload per-library data instead of
-    // showing / persisting stale data against the wrong library.
-    let _ = app.emit("library-changed", root.clone());
+    // showing / persisting stale data against the wrong library. Every window
+    // opens the current library when it starts; that is not a change, and
+    // announcing it stopped library-chat answers mid-stream.
+    if changed {
+        let _ = app.emit("library-changed", root.clone());
+    }
 
     // Track current root for token usage recording.
     crate::token_usage::set_root(&root);
@@ -938,14 +935,53 @@ struct PendingLocalImport {
     committed: bool,
 }
 
+/// Every window opens the library when it starts, so an import still copying its
+/// file (no meta.json yet) must be left alone: only folders no running import
+/// holds are leftovers.
+fn remove_interrupted_imports(root: &str) {
+    let papers_dir = std::path::Path::new(root).join("papers");
+    if let Ok(entries) = std::fs::read_dir(&papers_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("importing_")
+                    && !entry.path().join("meta.json").exists()
+                    && !import_in_progress(&entry.path())
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+}
+
+/// Folder names reserved by imports still running in this process. `open_library`
+/// removes `importing_*` folders without a meta.json as leftovers of an
+/// interrupted import; these are not leftovers. The names carry a fresh UUID, so
+/// the name alone identifies the folder, however the root path was spelled.
+fn imports_in_progress() -> &'static std::sync::Mutex<std::collections::HashSet<std::ffi::OsString>> {
+    static RUNNING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<std::ffi::OsString>>> =
+        std::sync::OnceLock::new();
+    RUNNING.get_or_init(Default::default)
+}
+
+fn import_in_progress(dir: &std::path::Path) -> bool {
+    dir.file_name().is_some_and(|name| imports_in_progress().lock().unwrap_or_else(|e| e.into_inner()).contains(name))
+}
+
 impl PendingLocalImport {
     fn new(root: &str, slug: &str, dir: &std::path::Path, id: uuid::Uuid) -> Self {
+        if let Some(name) = dir.file_name() {
+            imports_in_progress().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_os_string());
+        }
         Self { root: root.into(), slug: slug.into(), reserved_dir: dir.into(), id: id.to_string(), committed: false }
     }
 }
 
 impl Drop for PendingLocalImport {
     fn drop(&mut self) {
+        if let Some(name) = self.reserved_dir.file_name() {
+            imports_in_progress().lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+        }
         if self.committed { return; }
         let dir = paper::find_paper_dir(&self.root, &self.slug).unwrap_or_else(|| self.reserved_dir.clone());
         // A completed metadata record must still have the identity we reserved.
@@ -2297,7 +2333,7 @@ pub async fn fetch_provider_balances(
 /// Also what the PDF path uses: the print-preview window renders this same
 /// structure as HTML, so the three formats never drift apart in what they
 /// include.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn collect_annotations(
     slugs: Vec<String>,
     state: State<'_, LibraryRoot>,
@@ -2322,7 +2358,7 @@ fn papers_for_export(
 ///
 /// Returns the content rather than writing it: the save dialog belongs to the
 /// frontend, and `write_bytes_to_file` already guards where bytes may land.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_annotations(
     slugs: Vec<String>,
     format: String,
@@ -2373,7 +2409,7 @@ pub struct FolderExport {
 ///
 /// The folder is always newly created — never written into an existing one — so
 /// an export cannot overwrite anything the user already had there.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_annotations_to_folder(
     slugs: Vec<String>,
     format: String,
@@ -2488,7 +2524,7 @@ pub fn print_annotation_window(app: tauri::AppHandle) -> Result<(), String> {
 /// Providers with no media adapter are simply absent, which is how the studio
 /// knows not to list them. A provider with no key on file is skipped too: a task
 /// it could never run should not be offered.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_media_capabilities(
     state: State<'_, LibraryRoot>,
 ) -> Result<Vec<models::MediaProviderCapabilities>, String> {
@@ -3781,7 +3817,10 @@ pub async fn get_arxiv_schedule_status(
     state: State<'_, LibraryRoot>,
 ) -> Result<ArxivScheduleStatus, String> {
     let root = get_root(&state)?;
-    Ok(arxiv::get_schedule_status(&root))
+    // Polled every few seconds; it reads the whole inbox when no run is active.
+    tokio::task::spawn_blocking(move || arxiv::get_schedule_status(&root))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ── M8: arXiv fetch (HTTP in TypeScript via plugin-http, Rust only stores) ───
@@ -4367,7 +4406,7 @@ pub async fn get_library_size(state: State<'_, LibraryRoot>) -> Result<u64, Stri
 
 // ── Token usage ───────────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_token_usage(
     state: State<'_, LibraryRoot>,
 ) -> Result<Vec<crate::token_usage::UsageRecord>, String> {
@@ -4375,7 +4414,7 @@ pub fn get_token_usage(
     Ok(crate::token_usage::get_all(&root))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_token_usage(state: State<'_, LibraryRoot>) -> Result<(), String> {
     let root = get_root(&state)?;
     crate::token_usage::clear(&root)
@@ -4386,18 +4425,22 @@ pub fn clear_token_usage(state: State<'_, LibraryRoot>) -> Result<(), String> {
 // command wrappers. See that module for why a plain overwrite lost data across
 // machines and how the merge fixes it.
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_activity_log(root: String) -> Result<serde_json::Value, String> {
     Ok(crate::activity::read_log(&root))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_activity_log(
     root: String,
     device_id: String,
     data: serde_json::Value,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
+    // These commands used to run on the main thread, one at a time. Off it, two
+    // windows' saves could interleave their read-merge-write.
+    static SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SAVE.lock().unwrap_or_else(|e| e.into_inner());
     crate::activity::save_log(&root, &device_id, &data)?;
     let _ = app.emit("activity-log-saved", serde_json::json!({"root":root,"writer":device_id}));
     Ok(())
@@ -4416,9 +4459,22 @@ fn ui_state_path(root: &str) -> std::path::PathBuf {
     std::path::Path::new(root).join(".argus").join("ui_state.json")
 }
 
-#[tauri::command]
+/// Off the main thread these commands can overlap; a patch must not interleave
+/// with another write.
+static UI_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_ui_state() -> std::sync::MutexGuard<'static, ()> {
+    UI_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[tauri::command(async)]
 pub fn get_library_ui_state(root: String) -> Result<serde_json::Value, String> {
-    let path = ui_state_path(&root);
+    let _guard = lock_ui_state();
+    read_library_ui_state(&root)
+}
+
+fn read_library_ui_state(root: &str) -> Result<serde_json::Value, String> {
+    let path = ui_state_path(root);
     if !path.exists() {
         return Ok(serde_json::json!({}));
     }
@@ -4427,19 +4483,25 @@ pub fn get_library_ui_state(root: String) -> Result<serde_json::Value, String> {
     serde_json::from_str(&content).map_err(|e| format!("Parse ui_state.json: {e}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_library_ui_state(root: String, state: serde_json::Value) -> Result<(), String> {
-    let argus_dir = std::path::Path::new(&root).join(".argus");
+    let _guard = lock_ui_state();
+    write_library_ui_state(&root, &state)
+}
+
+fn write_library_ui_state(root: &str, state: &serde_json::Value) -> Result<(), String> {
+    let argus_dir = std::path::Path::new(root).join(".argus");
     std::fs::create_dir_all(&argus_dir).map_err(|e| format!("Create .argus: {e}"))?;
     let content =
-        serde_json::to_string_pretty(&state).map_err(|e| format!("Serialize ui_state.json: {e}"))?;
+        serde_json::to_string_pretty(state).map_err(|e| format!("Serialize ui_state.json: {e}"))?;
     crate::fsutil::atomic_write_str(&argus_dir.join("ui_state.json"), &content)
         .map_err(|e| format!("Write ui_state.json: {e}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn patch_library_ui_state(root: String, patch: serde_json::Value) -> Result<(), String> {
-    let mut state = get_library_ui_state(root.clone()).unwrap_or_else(|_| serde_json::json!({}));
+    let _guard = lock_ui_state();
+    let mut state = read_library_ui_state(&root).unwrap_or_else(|_| serde_json::json!({}));
     if !state.is_object() {
         state = serde_json::json!({});
     }
@@ -4448,7 +4510,7 @@ pub fn patch_library_ui_state(root: String, patch: serde_json::Value) -> Result<
             target.insert(key.clone(), value.clone());
         }
     }
-    save_library_ui_state(root, state)
+    write_library_ui_state(&root, &state)
 }
 
 // ── Folder paths ─────────────────────────────────────────────────────────────
@@ -4471,7 +4533,7 @@ pub async fn get_snippets_folder_path(state: State<'_, LibraryRoot>) -> Result<S
 
 // ── Snippet Library ───────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_snippet_libraries(
     state: State<'_, LibraryRoot>,
 ) -> Result<Vec<crate::models::SnippetLibrary>, String> {
@@ -4479,7 +4541,7 @@ pub fn list_snippet_libraries(
     snippets::list_snippet_libraries(&root)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_snippet_library(
     state: State<'_, LibraryRoot>,
     name: String,
@@ -4489,7 +4551,7 @@ pub fn create_snippet_library(
     snippets::create_snippet_library(&root, name, emoji)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_snippet_library(
     state: State<'_, LibraryRoot>,
     id: String,
@@ -4499,7 +4561,7 @@ pub fn rename_snippet_library(
     snippets::rename_snippet_library(&root, &id, name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_snippet_library_emoji(
     state: State<'_, LibraryRoot>,
     id: String,
@@ -4509,7 +4571,7 @@ pub fn update_snippet_library_emoji(
     snippets::update_snippet_library_emoji(&root, &id, emoji)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_snippet_library(
     state: State<'_, LibraryRoot>,
     id: String,
@@ -4518,7 +4580,7 @@ pub fn delete_snippet_library(
     snippets::delete_snippet_library(&root, &id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_snippets(
     state: State<'_, LibraryRoot>,
     library_id: String,
@@ -4527,7 +4589,7 @@ pub fn get_snippets(
     snippets::get_snippets(&root, &library_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_snippet(
     state: State<'_, LibraryRoot>,
     input: snippets::AddSnippetInput,
@@ -4536,7 +4598,7 @@ pub fn add_snippet(
     snippets::add_snippet(&root, input)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_snippet(
     state: State<'_, LibraryRoot>,
     library_id: String,
@@ -4548,7 +4610,7 @@ pub fn update_snippet(
     snippets::update_snippet(&root, &library_id, &id, tags, note)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_snippet(
     state: State<'_, LibraryRoot>,
     library_id: String,
@@ -4558,7 +4620,7 @@ pub fn delete_snippet(
     snippets::delete_snippet(&root, &library_id, &id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn move_snippet(
     state: State<'_, LibraryRoot>,
     id: String,
@@ -4575,7 +4637,7 @@ pub fn move_snippet(
 /// to known export file types as defence-in-depth: even if some content-injection
 /// bug let attacker-controlled script reach this command, it cannot be used to
 /// drop an executable, shell profile, or config file at an arbitrary path.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn write_bytes_to_file(path: String, bytes: Vec<u8>) -> Result<(), String> {
     const ALLOWED_EXT: &[&str] = &[
         "pdf", "png", "jpg", "jpeg", "webp", "svg", "gif", "json", "csv", "md",
@@ -4606,7 +4668,7 @@ pub fn write_bytes_to_file(path: String, bytes: Vec<u8>) -> Result<(), String> {
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn migrate_snippets_from_localstorage(
     state: State<'_, LibraryRoot>,
     libraries: Vec<crate::models::SnippetLibrary>,
@@ -4832,6 +4894,20 @@ mod local_import_tests {
         let slug = import_pdf_file(&f.root, &path, Some(f.collection.clone())).unwrap();
         assert!(metadata::find_pdf_in_dir(&f.root, &slug).exists());
         assert_eq!(collections::list_papers_in_collection(&f.root, &f.collection).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opening_the_library_keeps_an_import_that_is_still_copying() {
+        let f = Fixture::new();
+        let running = paper::reserve_paper_dir(&f.root, &format!("importing_{}", uuid::Uuid::new_v4().simple())).unwrap();
+        let left_over = paper::reserve_paper_dir(&f.root, &format!("importing_{}", uuid::Uuid::new_v4().simple())).unwrap();
+        let pending = PendingLocalImport::new(&f.root, running.file_name().unwrap().to_str().unwrap(), &running, uuid::Uuid::new_v4());
+        remove_interrupted_imports(&f.root);
+        assert!(running.exists(), "a running import's folder was removed");
+        assert!(!left_over.exists(), "an interrupted import's folder was kept");
+        // Once that import ends (here: rolled back), its folder is no longer protected.
+        drop(pending);
+        assert!(!import_in_progress(&running));
     }
 
     #[test]

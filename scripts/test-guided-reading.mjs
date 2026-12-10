@@ -28,7 +28,8 @@ const mocks = {
     const callbacks = window.__test.listeners.get(name) || new Set();
     window.__test.listeners.set(name, callbacks); callbacks.add(callback);
     return () => callbacks.delete(callback);
-  }; export const emit = async (name, payload) => window.__test.emit(name, payload);`,
+  }; export const emit = async (name, payload) => window.__test.emit(name, payload);
+  export const emitTo = async (target, name, payload) => window.__test.emit(name, payload);`,
   '@tauri-apps/api/window': `export const getCurrentWindow = () => ({ label: 'main',
     onResized: async () => () => {}, onFocusChanged: async () => () => {} });`,
   '@tauri-apps/api/webviewWindow': `export const getCurrentWebviewWindow = () => ({ label: 'main' });

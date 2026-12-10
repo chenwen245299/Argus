@@ -11,6 +11,7 @@
 // Conversations are stored beside the canvas (canvases/<id>.chat.json), the way
 // a paper's chat lives in the paper's folder: open the canvas and its history is
 // there, delete the canvas and the history goes with it.
+import { vDraft, type DraftHolder } from '../../utils/draftInput'
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
@@ -22,8 +23,9 @@ import ChatAnswerBody from '../ChatAnswerBody.vue'
 import ImagePreviewActions from '../ImagePreviewActions.vue'
 import ContextMeter from '../ContextMeter.vue'
 import { beginChatRun, applyRunUsage, legacyChatRun, recordCompactionUsage, type ChatRun, type StreamUsagePayload } from '../../utils/chatRunStats'
-import { applyContextCheckpoint, historyFingerprint, withContextDraft, type ContextCheckpoint, type ContextUsage, type PreparedContext } from '../../utils/chatContext'
+import { applyContextCheckpoint, historyFingerprint, type ContextCheckpoint, type ContextUsage, type PreparedContext } from '../../utils/chatContext'
 import { buildToolExchangeMessages } from '../../utils/agentHistory'
+import { awaitingApprovalElsewhere, withoutWrite, writesForConversation } from '../../utils/writeApprovals'
 import { SEND_PAPER_IMAGE_TOOL, type AgentStepImage } from '../../types/chatImages'
 import WriteConfirmCard from '../WriteConfirmCard.vue'
 import CanvasEditConfirmCard from '../CanvasEditConfirmCard.vue'
@@ -91,6 +93,9 @@ function legacyCanvasRuns(conv: CanvasConversation): ChatRun[] {
 const conversations = ref<CanvasConversation[]>([])
 const activeConvId = ref<string | null>(null)
 const input = ref('')
+// The composer binds through this holder so typing never re-renders the conversation.
+const draft: DraftHolder = { text: input }
+const contextDraft = () => ({ text: input.value })
 const loading = ref(false)
 const historyOpen = ref(false)
 const model = ref<ModelSelection | null>(null)
@@ -111,17 +116,37 @@ const stoppedRequests = new Set<string>()
 
 // A write the agent asked for, waiting on the user. Two shapes share the queue:
 // a note (the same card the library chat uses) and a canvas edit (drawn on the
-// canvas, approved here). Nothing happens until the card is answered.
+// canvas, approved here). Nothing happens until the card is answered. A request
+// belongs to the conversation that asked for it (`convId`): the card shows only
+// in that conversation, and another one's request waits, marked in the history,
+// until the user returns to it.
 type PendingWrite =
-  | { kind: 'note'; requestId: string; preview: AgentWritePreview }
-  | { kind: 'canvas'; requestId: string; preview: CanvasEditPreview }
+  | { kind: 'note'; requestId: string; convId: string; preview: AgentWritePreview }
+  | { kind: 'canvas'; requestId: string; convId: string; preview: CanvasEditPreview }
 const pendingWrites = ref<PendingWrite[]>([])
-const currentWrite = computed<PendingWrite | null>(() => pendingWrites.value[0] ?? null)
+const visibleWrites = computed(() => writesForConversation(pendingWrites.value, activeConvId.value))
+const currentWrite = computed<PendingWrite | null>(() => visibleWrites.value[0] ?? null)
+const awaitingApprovalConvIds = computed(() => new Set(pendingWrites.value.map(write => write.convId)))
+const approvalWaitingInHistory = computed(() => awaitingApprovalElsewhere(awaitingApprovalConvIds.value, activeConvId.value))
 // Narrowed views so each card gets the exact preview type it expects.
 const currentCanvasWrite = computed(() =>
   currentWrite.value?.kind === 'canvas' ? currentWrite.value : null)
 const currentNoteWrite = computed(() =>
   currentWrite.value?.kind === 'note' ? currentWrite.value : null)
+
+// The canvas shows the edit whose card is on screen, and only that one: the
+// store holds a single preview, and a card answered for one request must never
+// apply another's drawing. Opening another conversation takes the preview down;
+// returning draws it again. A request already answered (apply/discard) is left
+// for the panel to finish.
+watch(() => currentCanvasWrite.value?.requestId ?? null, (id, previous) => {
+  const shown = canvasStore.canvasEditRequest
+  if (previous && previous !== id && shown?.requestId === previous && shown.phase === 'preview') {
+    canvasStore.clearCanvasEdit(previous)
+  }
+  const write = currentCanvasWrite.value
+  if (write) canvasStore.proposeCanvasEdit(write.requestId, write.preview.canvasId, write.preview.ops)
+})
 
 // ── Model picker ─────────────────────────────────────────────────────────────
 //
@@ -321,7 +346,7 @@ const contextDisplay = computed(() => {
   const sel = model.value
   const usage = sel && activeConv.value?.contextStates?.[contextModelKey(sel)]?.usage
   if (!usage) return null
-  return withContextDraft(usage, input.value)
+  return usage
 })
 async function inspectContext() {
   const conv = activeConv.value, sel = model.value, root = libraryRoot.value
@@ -505,13 +530,18 @@ async function send() {
     (e) => {
       const p = e.payload
       if (!p?.requestId || !p.preview) return
+      // Deleted while it was answering: no view can open it to answer, so refuse
+      // at once rather than park a card nobody can reach.
+      if (!conversations.value.some(c => c.id === conv.id)) {
+        invoke('resolve_agent_write', { requestId: p.requestId, approved: false }).catch(() => {})
+        return
+      }
       if (p.preview.tool === 'edit_canvas') {
+        // Drawn on the canvas once its card is the one on screen (see below).
         const preview = p.preview as CanvasEditPreview
-        pendingWrites.value = [...pendingWrites.value, { kind: 'canvas', requestId: p.requestId, preview }]
-        // Ask the matching canvas panel to draw the change as a preview.
-        canvasStore.proposeCanvasEdit(p.requestId, preview.canvasId, preview.ops)
+        pendingWrites.value = [...pendingWrites.value, { kind: 'canvas', requestId: p.requestId, convId: conv.id, preview }]
       } else {
-        pendingWrites.value = [...pendingWrites.value, { kind: 'note', requestId: p.requestId, preview: p.preview as AgentWritePreview }]
+        pendingWrites.value = [...pendingWrites.value, { kind: 'note', requestId: p.requestId, convId: conv.id, preview: p.preview as AgentWritePreview }]
       }
     },
   ))
@@ -520,7 +550,7 @@ async function send() {
     if (!id) return
     const closing = pendingWrites.value.find(w => w.requestId === id)
     if (closing?.kind === 'canvas') canvasStore.clearCanvasEdit(id)
-    pendingWrites.value = pendingWrites.value.filter(w => w.requestId !== id)
+    pendingWrites.value = withoutWrite(pendingWrites.value, id)
   }))
 
   try {
@@ -608,9 +638,10 @@ function summarizeArgs(args: unknown): string {
 // ── Write confirmations ──────────────────────────────────────────────────────
 
 function answerWrite(approved: boolean) {
+  // Only ever the open conversation's own request.
   const pending = currentWrite.value
   if (!pending) return
-  pendingWrites.value = pendingWrites.value.slice(1)
+  pendingWrites.value = withoutWrite(pendingWrites.value, pending.requestId)
   // A canvas edit is applied (or dropped) by the panel that drew it.
   if (pending.kind === 'canvas') {
     canvasStore.resolveCanvasEdit(pending.requestId, approved ? 'apply' : 'discard')
@@ -637,6 +668,12 @@ function openConversation(id: string) {
 }
 
 function deleteConversation(id: string) {
+  // Its waiting writes go with it: no view could answer them any more.
+  for (const pending of writesForConversation(pendingWrites.value, id)) {
+    if (pending.kind === 'canvas') canvasStore.clearCanvasEdit(pending.requestId)
+    invoke('resolve_agent_write', { requestId: pending.requestId, approved: false }).catch(() => {})
+  }
+  pendingWrites.value = pendingWrites.value.filter(pending => pending.convId !== id)
   conversations.value = conversations.value.filter(c => c.id !== id)
   if (activeConvId.value === id) {
     const next = conversations.value[0] ?? blankConversation()
@@ -782,12 +819,13 @@ onUnmounted(() => {
           <Icon icon="fluent:add-24-regular" width="15" height="15" />
         </button>
         <button
-          class="cc-icon-btn"
+          class="cc-icon-btn cc-history-btn"
           :class="{ active: historyOpen }"
           :title="t('canvasChat.history')"
           @click="historyOpen = !historyOpen"
         >
           <Icon icon="fluent:history-24-regular" width="15" height="15" />
+          <span v-if="approvalWaitingInHistory" class="cc-approval-dot cc-history-dot" :title="t('chat.statusAwaitingApproval')" />
         </button>
       </div>
     </div>
@@ -804,103 +842,111 @@ onUnmounted(() => {
         :class="{ active: conv.id === activeConvId }"
         @click="openConversation(conv.id)"
       >
-        <span class="cc-history-title">{{ conv.title || t('canvasChat.untitledChat') }}</span>
+        <span class="cc-history-title">
+          <span v-if="awaitingApprovalConvIds.has(conv.id)" class="cc-approval-dot" :title="t('chat.statusAwaitingApproval')" />
+          {{ conv.title || t('canvasChat.untitledChat') }}
+        </span>
         <button class="cc-icon-btn tiny" :title="t('canvasChat.delete')" @click.stop="deleteConversation(conv.id)">
           <Icon icon="fluent:delete-24-regular" width="13" height="13" />
         </button>
       </div>
     </div>
 
-    <!-- Model picker: floats over the thread, like the paper AI tab's -->
-    <div ref="modelPickerRoot" class="cc-model-picker">
-      <button class="cc-model-trigger" @click.stop="toggleModelMenu()">
-        <span class="cc-model-icon">
-          <img v-if="logoOf(selectedOption)" :src="logoOf(selectedOption)" alt="" />
-          <span v-else class="cc-model-fallback">{{ selectedLabel.charAt(0).toUpperCase() }}</span>
-        </span>
-        <span class="cc-model-label">{{ selectedLabel }}</span>
-        <Icon class="cc-chevron" :class="{ open: modelMenuOpen }" icon="fluent:chevron-down-24-regular" width="12" height="12" />
-      </button>
+    <!-- Thread: the model picker floats over its top. It lives in here rather
+         than in the root, so an open history list pushes it down instead of
+         being covered by it. -->
+    <div class="cc-thread">
+      <!-- Model picker: floats over the thread, like the paper AI tab's -->
+      <div ref="modelPickerRoot" class="cc-model-picker">
+        <button class="cc-model-trigger" @click.stop="toggleModelMenu()">
+          <span class="cc-model-icon">
+            <img v-if="logoOf(selectedOption)" :src="logoOf(selectedOption)" alt="" />
+            <span v-else class="cc-model-fallback">{{ selectedLabel.charAt(0).toUpperCase() }}</span>
+          </span>
+          <span class="cc-model-label">{{ selectedLabel }}</span>
+          <Icon class="cc-chevron" :class="{ open: modelMenuOpen }" icon="fluent:chevron-down-24-regular" width="12" height="12" />
+        </button>
 
-      <div v-if="modelMenuOpen" class="cc-model-menu">
-        <div v-for="group in ai.groupedModels" :key="group.id" class="cc-model-group">
-          <div class="cc-model-group-name">
-            <span>{{ group.name }}</span>
-            <ProviderBalanceTag :provider-id="group.id" />
+        <div v-if="modelMenuOpen" class="cc-model-menu">
+          <div v-for="group in ai.groupedModels" :key="group.id" class="cc-model-group">
+            <div class="cc-model-group-name">
+              <span>{{ group.name }}</span>
+              <ProviderBalanceTag :provider-id="group.id" />
+            </div>
+            <button
+              v-for="option in group.models"
+              :key="`${option.providerId}::${option.modelId}`"
+              class="cc-model-row"
+              :class="{ active: isSelected(option) }"
+              @click="pickModel(option)"
+            >
+              <span class="cc-model-row-icon">
+                <img v-if="logoOf(option)" :src="logoOf(option)" alt="" />
+                <span v-else>{{ option.displayName.charAt(0).toUpperCase() }}</span>
+              </span>
+              <span class="cc-model-row-text">
+                <span class="cc-model-row-name">
+                  {{ option.displayName }}
+                  <span
+                    v-if="offerOf(option)"
+                    class="cc-offer-tag"
+                    :class="[offerOf(option)!.kind, { idle: !offerOf(option)!.activeNow }]"
+                    :title="offerOf(option)!.title"
+                  >{{ offerOf(option)!.label }}</span>
+                </span>
+                <span class="cc-model-row-meta">
+                  <span class="cc-row-size" :class="{ assumed: !sizeOf(option).known }" :title="sizeOf(option).title">{{ sizeOf(option).text }}</span>
+                  {{ modelCapabilityText(option) || option.modelId }}
+                </span>
+              </span>
+            </button>
           </div>
-          <button
-            v-for="option in group.models"
-            :key="`${option.providerId}::${option.modelId}`"
-            class="cc-model-row"
-            :class="{ active: isSelected(option) }"
-            @click="pickModel(option)"
-          >
-            <span class="cc-model-row-icon">
-              <img v-if="logoOf(option)" :src="logoOf(option)" alt="" />
-              <span v-else>{{ option.displayName.charAt(0).toUpperCase() }}</span>
-            </span>
-            <span class="cc-model-row-text">
-              <span class="cc-model-row-name">
-                {{ option.displayName }}
-                <span
-                  v-if="offerOf(option)"
-                  class="cc-offer-tag"
-                  :class="[offerOf(option)!.kind, { idle: !offerOf(option)!.activeNow }]"
-                  :title="offerOf(option)!.title"
-                >{{ offerOf(option)!.label }}</span>
-              </span>
-              <span class="cc-model-row-meta">
-                <span class="cc-row-size" :class="{ assumed: !sizeOf(option).known }" :title="sizeOf(option).title">{{ sizeOf(option).text }}</span>
-                {{ modelCapabilityText(option) || option.modelId }}
-              </span>
-            </span>
-          </button>
         </div>
       </div>
-    </div>
 
-    <!-- Messages -->
-    <div ref="messagesEl" class="cc-messages">
-      <div v-if="messages.length === 0" class="cc-empty">
-        <!-- Someone talking through a diagram — the canvas equivalent of the
-             reader in the paper panel. -->
-        <Icon icon="doodle:explaining-whiteboard" width="66" height="66" />
-        <p class="cc-empty-title">{{ t('canvasChat.emptyTitle') }}</p>
-        <ul class="cc-empty-hints">
-          <li>{{ t('canvasChat.hint1') }}</li>
-          <li>{{ t('canvasChat.hint2') }}</li>
-          <li>{{ t('canvasChat.hint3') }}</li>
-        </ul>
-      </div>
+      <!-- Messages -->
+      <div ref="messagesEl" class="cc-messages">
+        <div v-if="messages.length === 0" class="cc-empty">
+          <!-- Someone talking through a diagram — the canvas equivalent of the
+               reader in the paper panel. -->
+          <Icon icon="doodle:explaining-whiteboard" width="66" height="66" />
+          <p class="cc-empty-title">{{ t('canvasChat.emptyTitle') }}</p>
+          <ul class="cc-empty-hints">
+            <li>{{ t('canvasChat.hint1') }}</li>
+            <li>{{ t('canvasChat.hint2') }}</li>
+            <li>{{ t('canvasChat.hint3') }}</li>
+          </ul>
+        </div>
 
-      <div v-for="msg in messages" :key="msg.id" class="cc-msg" :class="msg.role">
-        <div v-if="msg.role === 'user'" class="cc-user-bubble">{{ msg.content }}</div>
-        <template v-else>
-          <!-- What the model looked at, so an answer about the canvas is checkable -->
-          <div v-if="msg.steps?.length" class="cc-steps">
-            <div v-for="(step, i) in msg.steps" :key="i" class="cc-step">
-              <Icon
-                :icon="step.ok === false ? 'fluent:error-circle-24-regular' : step.ok === undefined ? 'fluent:arrow-clockwise-24-regular' : 'fluent:checkmark-24-regular'"
-                width="12"
-                height="12"
-                :class="{ spin: step.ok === undefined }"
-              />
-              <span class="cc-step-tool">{{ step.tool }}</span>
-              <span v-if="step.args" class="cc-step-args">{{ step.args }}</span>
+        <div v-for="msg in messages" :key="msg.id" class="cc-msg" :class="msg.role">
+          <div v-if="msg.role === 'user'" class="cc-user-bubble">{{ msg.content }}</div>
+          <template v-else>
+            <!-- What the model looked at, so an answer about the canvas is checkable -->
+            <div v-if="msg.steps?.length" class="cc-steps">
+              <div v-for="(step, i) in msg.steps" :key="i" class="cc-step">
+                <Icon
+                  :icon="step.ok === false ? 'fluent:error-circle-24-regular' : step.ok === undefined ? 'fluent:arrow-clockwise-24-regular' : 'fluent:checkmark-24-regular'"
+                  width="12"
+                  height="12"
+                  :class="{ spin: step.ok === undefined }"
+                />
+                <span class="cc-step-tool">{{ step.tool }}</span>
+                <span v-if="step.args" class="cc-step-args">{{ step.args }}</span>
+              </div>
             </div>
-          </div>
-          <div class="cc-answer" :class="{ error: msg.error }">
-            <ChatAnswerBody
-              :content="streamText(msg)"
-              :streaming="msg.streaming"
-              :conversation-id="activeConvId"
-              :steps="msg.steps"
-              @open="previewImage = $event"
-            />
-            <span v-if="msg.streaming && !streamText(msg)" class="cc-thinking">{{ t('canvasChat.thinking') }}</span>
-            <ServerToolTraceCard :trace="msg.serverTools" />
-          </div>
-        </template>
+            <div class="cc-answer" :class="{ error: msg.error }">
+              <ChatAnswerBody
+                :content="streamText(msg)"
+                :streaming="msg.streaming"
+                :conversation-id="activeConvId"
+                :steps="msg.steps"
+                @open="previewImage = $event"
+              />
+              <span v-if="msg.streaming && !streamText(msg)" class="cc-thinking">{{ t('canvasChat.thinking') }}</span>
+              <ServerToolTraceCard :trace="msg.serverTools" />
+            </div>
+          </template>
+        </div>
       </div>
     </div>
 
@@ -910,7 +956,7 @@ onUnmounted(() => {
         v-if="currentCanvasWrite"
         :key="currentCanvasWrite.requestId"
         :preview="currentCanvasWrite.preview"
-        :queued="pendingWrites.length - 1"
+        :queued="visibleWrites.length - 1"
         @approve="answerWrite(true)"
         @reject="answerWrite(false)"
       />
@@ -918,7 +964,7 @@ onUnmounted(() => {
         v-else-if="currentNoteWrite"
         :key="currentNoteWrite.requestId"
         :preview="currentNoteWrite.preview"
-        :queued="pendingWrites.length - 1"
+        :queued="visibleWrites.length - 1"
         @approve="answerWrite(true)"
         @reject="answerWrite(false)"
       />
@@ -927,7 +973,7 @@ onUnmounted(() => {
 
       <div class="cc-composer">
         <textarea
-          v-model="input"
+          v-draft="draft"
           class="cc-input"
           rows="2"
           :placeholder="t('canvasChat.placeholder')"
@@ -935,7 +981,7 @@ onUnmounted(() => {
         />
         <div class="cc-composer-footer">
           <span class="cc-spacer" />
-          <ContextMeter :key="activeConvId ?? 'new'" :usage="contextDisplay" :busy="loading" :compacting="contextCompacting"
+          <ContextMeter :key="activeConvId ?? 'new'" :usage="contextDisplay" :draft="contextDraft" :busy="loading" :compacting="contextCompacting"
             :error="contextError" :notice="contextNotice" @inspect="inspectContext" @compact="compactContext" />
           <button v-if="loading" class="cc-send stop" @click="stop">
             <Icon icon="fluent:stop-24-filled" width="13" height="13" />
@@ -983,13 +1029,24 @@ onUnmounted(() => {
   background: var(--bg-primary);
 }
 
+/* The area under the header (and under the history list, when open) that the
+   messages scroll in. Positioned, so the floating picker is placed against it. */
+.cc-thread {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 /* ── Floating model picker ── */
 .cc-model-picker {
   position: absolute;
-  /* Same offset and size as the AI tab's picker: the two sit in the same slot
-     of the same panel, so any difference reads as the pill jumping when the
-     user switches tabs. */
-  top: calc(var(--content-header-height) + 18px);
+  /* Measured from the top of .cc-thread, which starts right under the header
+     while the history list is closed: the same slot as the AI tab's picker,
+     so the pill does not jump when the user switches tabs. With the history
+     list open, it sits below the list instead of over its rows. */
+  top: 18px;
   left: 50%;
   transform: translateX(-50%);
   /* Sized here rather than on the button: the button's own `100%` would
@@ -1214,6 +1271,28 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* A write waiting for approval in that conversation: the orange breathing dot
+   the paper AI and library chat histories use. */
+.cc-approval-dot {
+  --cc-approval-color: var(--status-awaiting-approval);
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--cc-approval-color);
+  animation: cc-approval-breathe 1.5s ease-in-out infinite;
+}
+.cc-history-btn { position: relative; }
+.cc-history-dot { position: absolute; top: 4px; right: 4px; margin: 0; }
+@keyframes cc-approval-breathe {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--cc-approval-color) 55%, transparent); }
+  50% { opacity: 0.45; box-shadow: 0 0 0 4px transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cc-approval-dot { animation: none; }
 }
 
 .cc-messages {

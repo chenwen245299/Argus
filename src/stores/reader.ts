@@ -57,6 +57,21 @@ interface PersistedTabs {
   groups: TabGroup[]
 }
 
+/** Same JSON content, ignoring key order (local and disk copies build their
+ *  objects in different orders). */
+function sameData(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  return stableJson(a) === stableJson(b)
+}
+
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k => [k, (v as Record<string, unknown>)[k]]))
+      : v)
+}
+
 export const useReaderStore = defineStore('reader', () => {
   const tabs      = ref<Tab[]>([])
   const tabGroups = ref<TabGroup[]>([])
@@ -643,8 +658,11 @@ export const useReaderStore = defineStore('reader', () => {
       // Keep local deletes whose tombstone may not have landed on disk yet, so a
       // sync-in from another machine can't momentarily resurrect them here.
       const pending = new Set((highlightTombstones.value[slug] ?? []).map(t => t.id))
-      setHighlights(slug, pending.size ? hl.filter(h => !pending.has(h.id)) : hl)
-      setReadingState(slug, rs)
+      const highlights = pending.size ? hl.filter(h => !pending.has(h.id)) : hl
+      // Every window focus reloads every open tab. Replacing unchanged data made
+      // each open viewer rebuild the highlight layers of all its pages.
+      if (!sameData(highlightsBySlug.value[slug], highlights)) setHighlights(slug, highlights)
+      if (!sameData(readingStateBySlug.value[slug], rs)) setReadingState(slug, rs)
     } catch (e) {
       console.error(`[reader] reload ${slug} after external change failed:`, e)
     }

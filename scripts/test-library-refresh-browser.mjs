@@ -25,7 +25,7 @@ before(async()=>{
     res.setHeader('Content-Type','text/html; charset=utf-8')
     res.end(await server.transformIndexHtml(req.url,`<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><div id="app"></div>
       <style>html,body,#app{margin:0;height:100%;overflow:hidden}.paper-list{height:100%}.test-workspace{height:100%;display:flex;flex-direction:column}.test-main{flex:1;min-height:0;display:flex}.test-main>.paper-list{flex:1;min-width:0}.test-main>.right-sidebar{width:360px;flex-shrink:0}</style><script type="module">
-      import{createApp,h,nextTick}from'vue';import{createPinia}from'pinia';import{addCollection}from'@iconify/vue';import fluent from'@iconify-json/fluent/icons.json';
+      import{createApp,h,nextTick,ref}from'vue';import{createPinia}from'pinia';import{addCollection}from'@iconify/vue';import fluent from'@iconify-json/fluent/icons.json';
       import PaperList from'/src/components/PaperList.vue';import{useLibraryStore}from'/src/stores/library.ts';import{useCollectionsStore}from'/src/stores/collections.ts';import{useSelectionStore}from'/src/stores/selection.ts';
       import{useReaderStore}from'/src/stores/reader.ts';
       const metadataMode=new URLSearchParams(location.search).has('metadata');
@@ -44,7 +44,7 @@ before(async()=>{
           if(name==='load_library_cache')return clone(t.disk);
           if(name==='scan_library'){const snapshot=clone(t.disk);if(t.hold)return new Promise(resolve=>t.releases.push(()=>resolve(snapshot)));return snapshot}
           if(name==='get_collections')return clone(t.collectionFile);
-          if(name==='get_canvas_note_titles_map')return {};
+          if(name==='get_canvas_note_titles_map'){const out={};for(const slug of args.slugs)if(t.canvasTitles?.[slug])out[slug]=t.canvasTitles[slug];return out}
           if(name==='get_current_library')return t.root;
           if(name==='get_activity_log')return {version:2,devices:{},days:{}};
           if(name==='get_paper_meta')return clone(t.metas.get(args.slug));
@@ -61,7 +61,9 @@ before(async()=>{
           return null;
         }};
       t.disk.forEach(p=>t.metas.set(p.slug,{...clone(p),venue:'Test Venue',doi:'10.1234/mock',cite_count:1,bibtex:'',related_ids:[]}));
-      const pinia=createPinia(),app=createApp({render:()=>metadataMode?h('div',{class:'test-workspace'},[h(TabBar),h('div',{class:'test-main'},[h(PaperList),h(RightSidebar,{activeTab:'metadata'})])]):h(PaperList)});app.use(pinia);app.use(i18n);
+      // MainView keeps the list mounted and hides it (v-show) while a paper is open.
+      const listShown=ref(true);
+      const pinia=createPinia(),app=createApp({render:()=>metadataMode?h('div',{class:'test-workspace'},[h(TabBar),h('div',{class:'test-main'},[h(PaperList),h(RightSidebar,{activeTab:'metadata'})])]):h('div',{class:'list-host',style:{height:'100%',display:listShown.value?'':'none'}},[h(PaperList,{shown:listShown.value})])});app.use(pinia);app.use(i18n);
       t.library=useLibraryStore(pinia);t.collections=useCollectionsStore(pinia);t.selection=useSelectionStore(pinia);t.reader=useReaderStore(pinia);
       await t.library.openLibrary(t.root);await t.collections.load();t.selection.selectNav('collection:current');if(metadataMode)t.reader.openPaper('paper-7','Research paper 7');app.mount('#app');
       t.settle=async()=>{await nextTick();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(requestAnimationFrame)};
@@ -74,6 +76,7 @@ before(async()=>{
       t.inspect=()=>({sameList:t.list===t.library.papers,sameObjects:t.objects.every((p,i)=>p===t.library.papers[i]),
         sameRows:t.rowData.every(({el,text})=>el.isConnected&&el.querySelector('.row-title').textContent===text),mutations:t.mutations.length,
         selected:[...t.selection.selectedSlugs],scroll:document.querySelector('.vue-recycle-scroller').scrollTop});
+      t.setListShown=value=>{listShown.value=value};
       t.ready=true;
       </script>`))
   })
@@ -83,6 +86,26 @@ before(async()=>{
   await page.route('**/*',r=>r.request().url().startsWith(origin)?r.continue():r.abort())
 })
 after(async()=>{await browser?.close();await server?.close()})
+import { hasSystemWebView, runInSystemWebView } from './webview-eval.mjs'
+// Scroll down a 300-paper collection, select two rows, hide the list as a paper
+// tab does, then show it again.
+const HIDE_AND_RETURN=`const t=window.__test;t.disk=Array.from({length:300},(_,i)=>t.row(i));t.collectionFile.assignments=t.disk.map(p=>({paper_id:p.id,collection_id:'current'}));
+  await t.collections.load();await t.library.refresh();await t.settle();
+  const scroller=document.querySelector('.vue-recycle-scroller');scroller.scrollTop=2400;scroller.dispatchEvent(new Event('scroll'));
+  await new Promise(r=>setTimeout(r,350));await t.settle();
+  const visible=()=>[...document.querySelectorAll('.paper-row')].filter(el=>{const r=el.getBoundingClientRect();return r.bottom>0&&r.top<innerHeight&&r.height>0}).map(el=>el.querySelector('.row-title').textContent).sort();
+  t.selection.selectedSlugs=['paper-40','paper-41'];await t.settle();
+  const before={scroll:scroller.scrollTop,rows:visible()},calls=t.calls.length;
+  t.setListShown(false);await t.settle();await new Promise(r=>setTimeout(r,200));
+  t.setListShown(true);await t.settle();await new Promise(r=>setTimeout(r,300));await t.settle();
+  return{before,after:{scroll:scroller.scrollTop,rows:visible()},sameScroller:scroller.isConnected,selected:[...t.selection.selectedSlugs].sort(),
+    reloads:t.calls.slice(calls).map(c=>c.name).filter(n=>n==='get_canvas_note_titles_map'||n==='get_collections')}`
+function checkReturn(result){
+  assert(result.before.scroll>0,JSON.stringify(result))
+  assert.equal(result.after.scroll,result.before.scroll,JSON.stringify(result))
+  assert(result.before.rows.length>3);assert.deepEqual(result.after.rows,result.before.rows)
+  assert.equal(result.sameScroller,true);assert.deepEqual(result.selected,['paper-40','paper-41']);assert.deepEqual(result.reloads,[])
+}
 async function open(metadata=false){await page.goto(origin+'/__refresh-test'+(metadata?'?metadata=1':''));await page.waitForFunction(()=>window.__test?.ready).catch(async e=>{console.log(await page.evaluate(()=>({text:document.body.innerText,test:window.__test?{calls:window.__test.calls,root:window.__test.library?.currentPath,error:window.__test.library?.error}:null})));throw e});await page.locator('.paper-row').first().waitFor();await page.evaluate(()=>window.__test.settle())}
 
 test('idle reconciliation keeps unchanged rows, selection and DOM untouched',async()=>{
@@ -231,4 +254,42 @@ test('clicking list whitespace clears all selected rows and resets the Shift-sel
   await rows.nth(2).click({modifiers:['Shift']})
   assert.equal(await page.locator('.paper-row.selected').count(),1,'a cleared selection must not reuse the previous range anchor')
   assert.deepEqual(errors,[])
+})
+
+test('a list hidden while a paper is open comes back at the same rows, scroll position and selection',async()=>{
+  await open()
+  checkReturn(await page.evaluate(new Function(`return (async()=>{${HIDE_AND_RETURN}})()`)))
+  assert.deepEqual(errors,[])
+})
+
+test('a list hidden by an opening paper takes its menu with it; canvas note titles follow changed rows',async()=>{
+  await open()
+  await page.locator('.paper-row').nth(2).click({button:'right'})
+  await page.locator('.ctx-menu').waitFor()
+  await page.evaluate(async()=>{window.__test.setListShown(false);await window.__test.settle()})
+  assert.equal(await page.locator('.ctx-menu').count(),0)
+  await page.evaluate(async()=>{window.__test.setListShown(true);await window.__test.settle()})
+  const result=await page.evaluate(async()=>{
+    const t=window.__test,titleReads=from=>t.calls.slice(from).filter(c=>c.name==='get_canvas_note_titles_map').map(c=>c.args.slugs)
+    // A note pinned on a canvas arrives from another device: only that paper's meta changed.
+    let from=t.calls.length
+    t.canvasTitles={'paper-3':['Synced canvas note']};t.disk.find(p=>p.slug==='paper-3').meta_mtime=2
+    await t.library.refresh();await t.settle();await new Promise(r=>setTimeout(r,30));await t.settle()
+    const changed=titleReads(from)
+    // An edit that leaves every stamp alone reads nothing.
+    from=t.calls.length;await t.library.refresh();await t.settle()
+    const unchanged=titleReads(from)
+    // Another library with the same slugs: everything is read again.
+    from=t.calls.length;t.library.currentPath='/another-library';await t.settle();await new Promise(r=>setTimeout(r,30))
+    const otherLibrary=titleReads(from);t.library.currentPath=t.root;await t.settle()
+    return{changed,unchanged,otherLibrary}
+  })
+  assert.deepEqual(result.changed,[['paper-3']])
+  assert.deepEqual(result.unchanged,[])
+  assert.equal(result.otherLibrary.length,1);assert.ok(result.otherLibrary[0].length>=8,JSON.stringify(result))
+  assert.deepEqual(errors,[])
+})
+
+test('in the system WKWebView too, the hidden list returns where it was',{skip:!hasSystemWebView},async()=>{
+  checkReturn(await runInSystemWebView(origin+'/__refresh-test','!!window.__test?.ready&&!!document.querySelector(".paper-row")',HIDE_AND_RETURN))
 })

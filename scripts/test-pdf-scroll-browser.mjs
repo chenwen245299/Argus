@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { hasSystemWebView, runInSystemWebView } from './webview-eval.mjs'
 const { chromium } = await import(process.env.ARGUS_TEST_PLAYWRIGHT || 'playwright')
 let server, browser, page, origin, profile
 const errors = []
@@ -54,6 +55,7 @@ before(async () => {
       import PdfViewer from'/src/components/PdfViewer.vue';import{ i18n }from'/src/i18n/index.ts';
       import{pdfDocumentCacheKey,readPdfPageCache,pdfPageCacheKey,writePdfPageCache}from'/src/utils/pdfPageCache.ts';
       import*as limitedCache from'/src/utils/pdfPageCache.ts?cache-limits-test';
+      import{tabSnapshot}from'/src/utils/tabSnapshots.ts';
       import'/src/assets/main.css';import'/src/assets/themes.css';import'pdfjs-dist/legacy/web/pdf_viewer.css';
       const data=Array.from(new Uint8Array(await(await fetch('/__book.pdf'+location.search)).arrayBuffer()));
       localStorage.setItem('argus:pdf-zoom:book','2.28');
@@ -71,7 +73,7 @@ before(async () => {
               return{promise:Promise.race([task.promise.then(()=>new Promise(r=>setTimeout(r,t.delay))),cancelled]),cancel(){task.cancel();cancel()}}};
             return p;
           };
-        }}),library:reactive({papers:[]}),speech:reactive({isReading:false,state:'idle',playhead:null,isReadingPaper:()=>false,isReadingText:()=>false,stop(){}}),
+        }}),library:reactive({papers:[],currentPath:'/mock-library'}),speech:reactive({isReading:false,state:'idle',playhead:null,isReadingPaper:()=>false,isReadingText:()=>false,stop(){}}),
         async invoke(name,args){t.calls.push({name,args});
           if(name==='read_pdf_bytes')return data;
           if(name==='get_highlights')return [];
@@ -86,6 +88,7 @@ before(async () => {
       t.scroll=idx=>{const c=document.querySelector('.pdf-container'),p=document.querySelector('[data-page-index="'+idx+'"]');c.scrollTop=p.offsetTop-3};
       t.cached=async idx=>{const p=document.querySelector('[data-page-index="'+idx+'"]'),box=p.getBoundingClientRect();return !!await readPdfPageCache(pdfPageCacheKey(component.value.snapshot().document,idx,Math.round(box.width*devicePixelRatio),Math.round(box.height*devicePixelRatio)))};
       t.cacheKeys=()=>new Promise(resolve=>{const r=indexedDB.open('argus-pdf-pages-v1',1);r.onsuccess=()=>{const db=r.result,tx=db.transaction(['pages','usage']);const keys=tx.objectStore('pages').getAllKeys(),usage=tx.objectStore('usage').get('total');tx.oncomplete=()=>{resolve({keys:keys.result,usage:usage.result});db.close()}}});
+      t.tabSnapshot=tabSnapshot;
       t.pdfDocumentCacheKey=pdfDocumentCacheKey;t.writePdfPageCache=writePdfPageCache;t.pageCacheKey=pdfPageCacheKey;t.limitedCache=limitedCache;
       t.ready=true;
       </script>`))
@@ -235,4 +238,132 @@ test('the original scanned book scrolls and reopens from persisted bitmaps',{ski
   assert.equal(await page.locator('[data-page-index="19"] .pdf-canvas').evaluate(img=>img.tagName),'IMG')
   assert.deepEqual(await bitmapDigest(19),pixels)
   assert.deepEqual(errors,[])
+})
+
+test('scrolling meets only passive wheel listeners; holding ⌘ arms the zoom listener',async()=>{
+  await open('?seed=wheel');await settled()
+  const cdp=await page.context().newCDPSession(page)
+  const wheel=async()=>{
+    const {result}=await cdp.send('Runtime.evaluate',{expression:'document.querySelector(".pdf-container")'})
+    const {listeners}=await cdp.send('DOMDebugger.getEventListeners',{objectId:result.objectId})
+    return listeners.filter(l=>l.type==='wheel').map(l=>l.passive)
+  }
+  assert.deepEqual(await wheel(),[true])
+  const box=await page.locator('.pdf-container').boundingBox()
+  await page.mouse.move(box.x+box.width/2,box.y+box.height/2)
+  const scale=()=>page.evaluate(()=>window.__test.component().scale)
+  const before=await scale()
+  await page.keyboard.down('Meta')
+  assert.deepEqual((await wheel()).sort(),[false,true])
+  await page.mouse.wheel(0,-120)
+  await page.waitForFunction(s=>window.__test.component().scale>s,before)
+  await page.keyboard.up('Meta')
+  assert.deepEqual(await wheel(),[true])
+  // A plain wheel scrolls and leaves the zoom alone.
+  const zoomed=await scale(),top=await page.locator('.pdf-container').evaluate(el=>el.scrollTop)
+  await page.mouse.wheel(0,400)
+  await page.waitForFunction(t=>document.querySelector('.pdf-container').scrollTop>t,top)
+  assert.equal(await scale(),zoomed)
+  // Losing focus while ⌘ is down cannot leave the cancelling listener behind.
+  await page.keyboard.down('Meta');await page.evaluate(()=>window.dispatchEvent(new Event('blur')))
+  assert.deepEqual(await wheel(),[true])
+  await page.keyboard.up('Meta')
+  // ⌘ held down while another window had focus: no key event, only the wheel
+  // says so. That notch zooms and arms the cancelling listener, so the next ones
+  // only zoom; a wheel without the key disarms it (no keyup comes either).
+  const unseen=await scale()
+  const at={clientX:box.x+box.width/2,clientY:box.y+box.height/2,bubbles:true,cancelable:true}
+  await page.locator('.pdf-container').evaluate((el,at)=>el.dispatchEvent(new WheelEvent('wheel',{...at,deltaY:-120,metaKey:true})),at)
+  await page.waitForFunction(s=>window.__test.component().scale>s,unseen)
+  assert.deepEqual((await wheel()).sort(),[false,true])
+  const cancelled=await page.locator('.pdf-container').evaluate((el,at)=>!el.dispatchEvent(new WheelEvent('wheel',{...at,deltaY:-120,metaKey:true})),at)
+  assert.equal(cancelled,true)
+  await page.locator('.pdf-container').evaluate((el,at)=>el.dispatchEvent(new WheelEvent('wheel',{...at,deltaY:40})),at)
+  assert.deepEqual(await wheel(),[true])
+  await cdp.detach()
+  assert.deepEqual(errors,[])
+})
+
+test('the scroll thumb shows on scroll and follows the position',async()=>{
+  await open('?seed=thumb');await settled()
+  const read=()=>page.evaluate(()=>{
+    const c=document.querySelector('.pdf-container'),t=document.querySelector('.pdf-scroll-thumb-y')
+    if(!t)return null
+    const y=Number(/translateY\(([-\d.]+)px\)/.exec(t.style.transform)?.[1])
+    return{y,height:parseFloat(t.style.height),visible:t.classList.contains('visible'),ratio:c.scrollTop/(c.scrollHeight-c.clientHeight),track:c.clientHeight-8}
+  })
+  await scroll(4)
+  await page.waitForFunction(()=>document.querySelector('.pdf-scroll-thumb-y.visible'))
+  const middle=await read()
+  assert.ok(middle&&middle.height>=32,JSON.stringify(middle))
+  // Offset = inset + (track - size) * scrolled fraction.
+  assert.ok(Math.abs(middle.y-(4+(middle.track-middle.height)*middle.ratio))<1,JSON.stringify(middle))
+  await page.evaluate(()=>{const c=document.querySelector('.pdf-container');c.scrollTop=c.scrollHeight})
+  await page.waitForFunction(y=>Number(/translateY\(([-\d.]+)px\)/.exec(document.querySelector('.pdf-scroll-thumb-y').style.transform)?.[1])>y,middle.y)
+  const end=await read()
+  assert.ok(Math.abs(end.y+end.height-(4+end.track))<1,JSON.stringify(end))
+  // It fades out once the scrolling stops.
+  await page.waitForFunction(()=>!document.querySelector('.pdf-scroll-thumb-y').classList.contains('visible'),null,{timeout:3000})
+  assert.deepEqual(errors,[])
+})
+
+test('a tab sent to the background leaves a thumbnail of what was on screen',async()=>{
+  await open('?seed=overview');await settled()
+  assert.equal(await page.evaluate(()=>window.__test.tabSnapshot('/mock-library','book')),null)
+  await page.evaluate(()=>{window.__test.reader.activeSlug='another-tab'})
+  await page.waitForFunction(()=>window.__test.tabSnapshot('/mock-library','book'))
+  const shot=await page.evaluate(async()=>{
+    const snap=window.__test.tabSnapshot('/mock-library','book'),img=new Image();img.src=snap.url;await img.decode()
+    const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight
+    const x=c.getContext('2d');x.drawImage(img,0,0)
+    const at=(fx,fy)=>Array.from(x.getImageData(Math.round(c.width*fx),Math.round(c.height*fy),1,1).data.slice(0,3))
+    const box=document.querySelector('.pdf-container').getBoundingClientRect(),page=document.querySelector('[data-page-index="0"]').getBoundingClientRect()
+    return{kind:snap.kind,size:[c.width,c.height],aspect:[box.width,box.height],centre:at(.5,.5),gap:at(Math.max(0,(page.left-box.left)/2)/box.width,.5)}
+  })
+  const near=(a,b,d=8)=>a.every((v,i)=>Math.abs(v-b[i])<=d)
+  assert.equal(shot.kind,'view');assert.equal(shot.size[0],480)
+  assert.ok(Math.abs(shot.size[1]-Math.round(480*shot.aspect[1]/shot.aspect[0]))<=1,JSON.stringify(shot))
+  // The page's blue panel under the centre of the view, and the grey beside the page.
+  assert.ok(near(shot.centre,[26,51,153]),JSON.stringify(shot))
+  assert.ok(near(shot.gap,[233,233,236]),JSON.stringify(shot))
+  // Back in front and away again: the newer view replaces the old one.
+  const first=await page.evaluate(()=>window.__test.tabSnapshot('/mock-library','book').url)
+  await page.evaluate(()=>{window.__test.reader.activeSlug='book'});await scroll(6);await settled()
+  await page.evaluate(()=>{window.__test.reader.activeSlug='another-tab'})
+  await page.waitForFunction(url=>window.__test.tabSnapshot('/mock-library','book')?.url!==url,first)
+  // A library switch changes the root before the new library's tabs replace this
+  // one: what it showed belongs to the old library, so it is kept for neither.
+  const kept=await page.evaluate(()=>window.__test.tabSnapshot('/mock-library','book').url)
+  await page.evaluate(()=>{window.__test.reader.activeSlug='book'});await settled()
+  await page.evaluate(()=>{window.__test.library.currentPath='/other-library';window.__test.reader.activeSlug='another-tab'})
+  await page.waitForTimeout(150)
+  assert.equal(await page.evaluate(()=>window.__test.tabSnapshot('/other-library','book')),null)
+  assert.equal(await page.evaluate(()=>window.__test.tabSnapshot('/mock-library','book').url),kept)
+  await page.evaluate(()=>{window.__test.library.currentPath='/mock-library'})
+  assert.deepEqual(errors,[])
+})
+
+test('in the system WKWebView too, the thumbnail holds the page that was on screen',{skip:!hasSystemWebView},async()=>{
+  const result=await runInSystemWebView(origin+'/__viewer?seed=webkit',
+    '!!window.__test?.component?.()?.snapshot?.().rendered.length',
+    `const t=window.__test,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+     const idle=()=>{const s=t.component().snapshot();return !s.inFlight.length&&!s.queued.length};
+     while(!idle())await sleep(30);
+     const {drawViewportSnapshot}=await import('/src/utils/tabSnapshots.ts');
+     // WebKit coarsens its clock, so time a batch.
+     const c=document.querySelector('.pdf-container'),started=performance.now();
+     for(let i=0;i<20;i++)drawViewportSnapshot(c,{paper:'.page-wrapper',bitmap:'.pdf-canvas'},480);
+     const drawMs=(performance.now()-started)/20;
+     t.reader.activeSlug='another-tab';
+     while(!t.tabSnapshot('/mock-library','book'))await sleep(20);
+     const snap=t.tabSnapshot('/mock-library','book'),img=new Image();img.src=snap.url;await img.decode();
+     const k=document.createElement('canvas');k.width=img.naturalWidth;k.height=img.naturalHeight;const x=k.getContext('2d');x.drawImage(img,0,0);
+     const at=(fx,fy)=>Array.from(x.getImageData(Math.round(k.width*fx),Math.round(k.height*fy),1,1).data.slice(0,3));
+     const box=c.getBoundingClientRect(),page=document.querySelector('[data-page-index="0"]').getBoundingClientRect();
+     return{kind:snap.kind,size:[k.width,k.height],centre:at(.5,.5),gap:at(Math.max(0,(page.left-box.left)/2)/box.width,.5),drawMs}`)
+  const near=(a,b,d=8)=>a.every((v,i)=>Math.abs(v-b[i])<=d)
+  assert.equal(result.kind,'view');assert.equal(result.size[0],480)
+  assert.ok(near(result.centre,[26,51,153]),JSON.stringify(result))
+  assert.ok(near(result.gap,[233,233,236]),JSON.stringify(result))
+  console.log(`WKWebView: 20 tab thumbnails drew in ${(result.drawMs*20).toFixed(1)} ms in all`)
 })

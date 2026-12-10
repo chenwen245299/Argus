@@ -1606,7 +1606,11 @@ watch(
     if (req.phase === 'preview') drawEditPreview(req)
     else if (req.phase === 'apply') { if (activeEdit?.requestId === req.requestId) applyEditPreview() }
     else if (req.phase === 'discard') { if (activeEdit?.requestId === req.requestId) discardEditPreview() }
-  }
+  },
+  // Every step in order: answering one edit and drawing the next queued one
+  // happen in the same tick, and a coalesced watcher would see only the second
+  // and drop the approved edit with the old preview.
+  { flush: 'sync' },
 )
 
 // ── Keyboard shortcuts (canvas only) ──────────────────────────────────────────

@@ -82,6 +82,11 @@ test('retractions drop unedited marks and record tombstones, but never a mark ed
 })
 
 test('paper and library chat forward the approved color list against the exact queued request, while rejections omit edits', async () => {
+  // answerWrite removes its request with the shared helper; run the real one.
+  const helpers = ts.transpileModule(await readFile(new URL('../src/utils/writeApprovals.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2021 },
+  }).outputText
+  const { withoutWrite } = await import('data:text/javascript,' + encodeURIComponent(helpers))
   for (const path of ['../src/components/tabs/AiTab.vue', '../src/components/LibraryChat.vue']) {
     const source = await readFile(new URL(path, import.meta.url), 'utf8')
     const script = source.slice(source.indexOf('>') + 1, source.indexOf('</script>'))
@@ -90,9 +95,9 @@ test('paper and library chat forward the approved color list against the exact q
     for (const approved of [true, false]) {
       const pending = { requestId: 'colored-request', answerId: 'colored-answer', preview: { passages: [{ color: '#FFEB3B' }] } }
       const queue = ref([pending, { requestId: 'next-request' }]), calls = [], broadcasts = []
-      const answer = new Function('currentWrite', 'pendingWrites', 'invoke', 'broadcastStreamUpdate', ts.transpileModule(`${fn}\nreturn answerWrite;`, {
+      const answer = new Function('currentWrite', 'pendingWrites', 'invoke', 'broadcastStreamUpdate', 'withoutWrite', ts.transpileModule(`${fn}\nreturn answerWrite;`, {
         compilerOptions: { target: ts.ScriptTarget.ES2021 },
-      }).outputText)({ value: pending }, queue, async (command, args) => calls.push({ command, args }), id => broadcasts.push(id))
+      }).outputText)({ value: pending }, queue, async (command, args) => calls.push({ command, args }), id => broadcasts.push(id), withoutWrite)
       answer(approved, ['#90CAF9'])
       assert.deepEqual(calls, [{ command: 'resolve_agent_write', args: { requestId: 'colored-request', approved, passageColors: approved ? ['#90CAF9'] : null } }])
       assert.equal(queue.value[0].requestId, 'next-request')

@@ -34,6 +34,16 @@ before(async () => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8')
     res.end(await server.transformIndexHtml(req.url, `<!doctype html><html><meta charset="utf-8"><body><div id="app"></div>
       <style>body{margin:0}#app{height:100vh}.test-panel{height:100vh;width:500px}.lc-root{height:100vh}</style>
+      <script>
+      // Counts component updates (Vue reports them to a devtools hook in development builds).
+      if (location.search.includes('count-renders')) {
+        window.__renders = {};
+        window.__VUE_DEVTOOLS_GLOBAL_HOOK__ = { enabled: true, on() {}, once() {}, off() {}, appRecords: [], emit(event, ...args) {
+          const name = event === 'component:updated' && args[3]?.type?.__name;
+          if (name) window.__renders[name] = (window.__renders[name] || 0) + 1;
+        } };
+      }
+      </script>
       <script type="module">
       import { createApp, h, ref } from 'vue';
       import { createPinia } from 'pinia';
@@ -63,6 +73,19 @@ before(async () => {
             reservedTokens:1000,thresholdTokens:80000,estimated:true,capacityEstimated:false,mediaEstimated:false,canCompact:true,providerId:args.providerId,modelId:args.modelId}});
           if (command === 'get_paper_meta') return Promise.resolve({title:'Example paper',abstract:'A paper'});
           if (new URLSearchParams(location.search).has('replay-steered') && ['get_library_conversations','get_paper_ai_conversations'].includes(command)) return Promise.resolve(JSON.parse(sessionStorage.getItem('steered-conversation')||'[]'));
+          const longTurns = Number(new URLSearchParams(location.search).get('long') || 0);
+          if (longTurns && ['get_library_conversations','get_paper_ai_conversations'].includes(command)) {
+            const createdAt='2026-10-15T00:00:00Z', messages=[], nodes=[];
+            for (let i=0;i<longTurns;i++) {
+              const user={id:'u'+i,role:'user',content:'问题 '+i,createdAt};
+              const answer={id:'a'+i,content:'## 回答 '+i+'\\n\\n公式 $x_'+i+'$ 与 **重点**。',createdAt,
+                providerId:'provider',providerName:'Example',modelId:'test-vision',modelName:'Test vision'};
+              messages.push(user,{...answer,role:'assistant'});
+              nodes.push(user,{id:'g'+i,role:'assistantGroup',promptId:user.id,createdAt,answers:[answer]});
+            }
+            return Promise.resolve([{id:'long-conversation',slug:'paper',title:'Long',createdAt,updatedAt:createdAt,
+              selectedPaperSlugs:[],messages,nodes}]);
+          }
           if (savedReasoning && ['get_library_conversations','get_paper_ai_conversations'].includes(command)) {
             const createdAt='2026-10-15T00:00:00Z';
             const user={id:'saved-user',role:'user',content:'Saved question',createdAt};
@@ -72,6 +95,10 @@ before(async () => {
               selectedPaperSlugs:[],messages:[user,{...answer,role:'assistant'}],
               nodes:[user,{id:'saved-group',role:'assistantGroup',promptId:user.id,createdAt,answers:[answer]}]}]);
           }
+          const paperCount = Number(new URLSearchParams(location.search).get('papers') || 0);
+          if (command === 'list_papers' && paperCount) return Promise.resolve(Array.from({ length: paperCount }, (_, i) => ({
+            slug: 'paper-' + i, title: (i === 7 ? 'Attention Is All You Need' : 'Library paper ' + i), authors: i === 9 ? ['Yoshua Bengio', 'Ada Lovelace', 'Alan Turing'] : ['Author ' + i],
+            year: 2000 + (i % 25), venue: '', tags: [], file_type: 'pdf' })));
           if (['get_paper_ai_conversations','get_paper_chat','get_library_conversations','list_papers'].includes(command)) return Promise.resolve([]);
           if (command.startsWith('save_')) test.saved.push({command,args:JSON.parse(JSON.stringify(args))});
           if (command === 'chat_with_library') return new Promise((resolve,reject) => test.requests.push({args,resolve,reject}));
@@ -364,11 +391,14 @@ for (const mode of ['sidebar','standalone','library']) {
     }, {index,id,annotation})
     const showHistory=async()=>{if(mode==='sidebar')await page.getByTitle('对话历史',{exact:true}).click()}
     const hideHistory=async()=>{if(mode==='sidebar')await page.locator('.history-head .icon-btn').click()}
+    const openConversation=async title=>{await showHistory();await page.locator(mode==='library'?'.conv-item':'.history-item').filter({hasText:title}).click()}
     const colors=()=>page.locator('.conv-pulse').evaluateAll(dots=>dots.map(dot=>({color:getComputedStyle(dot).backgroundColor,title:dot.title})))
     await confirm(0,'first-note'); await confirm(0,'second-annotation',true)
     // A different conversation remains green while the first waits for approval.
     await page.locator('.composer .toolbar-btn[title="新建对话"]').click()
     await send('still generating'); await count(2)
+    // The approvals wait in the conversation that asked for them.
+    assert.equal(await page.locator('.write-confirm').count(),0)
     await showHistory()
     await page.locator('.conv-pulse.awaiting-approval').waitFor()
     let dots=await colors()
@@ -376,11 +406,13 @@ for (const mode of ['sidebar','standalone','library']) {
     assert.equal(dots.filter(dot=>dot.color==='rgb(34, 197, 94)'&&dot.title==='正在生成').length,1)
     if(process.env.ARGUS_TEST_OUTPUT_DIR){await mkdir(process.env.ARGUS_TEST_OUTPUT_DIR,{recursive:true});await page.screenshot({path:process.env.ARGUS_TEST_OUTPUT_DIR+'/approval-status-'+mode+'.png'})}
     await hideHistory()
+    await openConversation('awaiting conversation')
     await page.locator('.write-confirm .wc-actions .primary').click()
     await showHistory(); assert.equal(await page.locator('.conv-pulse.awaiting-approval').count(),1); await hideHistory()
     await page.locator('.write-confirm .wc-actions .wc-btn:not(.primary)').click()
     await showHistory(); assert.equal(await page.locator('.conv-pulse.awaiting-approval').count(),0)
     assert.equal((await colors()).filter(dot=>dot.color==='rgb(34, 197, 94)').length,2); await hideHistory()
+    await openConversation('still generating')
     await confirm(1,'timed-out')
     await showHistory(); assert.equal(await page.locator('.conv-pulse.awaiting-approval').count(),1); await hideHistory()
     await page.evaluate(()=>window.__test.emit(window.__test.requests[1].args.eventName+'-confirm-close',{requestId:'timed-out'}))
@@ -410,6 +442,9 @@ test('steering refuses only approvals belonging to the stopped conversation', as
     await send('steer second','Meta+Enter'); await count(3)
     const decisions=await page.evaluate(()=>window.__test.calls.filter(c=>c.command==='resolve_agent_write').map(c=>c.args))
     assert.deepEqual(decisions,[{requestId:'approval-1',approved:false}])
+    assert.equal(await page.locator('.write-confirm').count(),0,'the first conversation\'s approval is not shown here')
+    if (mode==='sidebar') await page.getByTitle('对话历史',{exact:true}).click()
+    await page.locator(mode==='library'?'.conv-item':'.history-item').filter({hasText:'first conversation'}).click()
     assert.equal(await page.locator('.write-confirm').count(),1,'the other conversation still requires its own approval')
     await finish(0); await finish(2)
   }
@@ -830,3 +865,79 @@ for(const mode of ['library','sidebar','standalone']) {
     await finish(2);assert.deepEqual(errors,[])
   })
 }
+
+for (const mode of ['standalone', 'library']) {
+  test(`${mode}: typing re-renders only the composer, and an open IME composition leaves the draft alone`, async () => {
+    await page.goto(`${origin}/__queue-test?mode=${mode}&long=12&count-renders=1`)
+    await page.waitForFunction(() => window.__test?.mounted)
+    await page.getByText('回答 11', { exact: true }).waitFor()
+    const host = mode === 'library' ? 'LibraryChat' : 'AiTab'
+    const send = page.locator('.send-btn:not(.stop-btn)').last()
+    assert.equal(await send.isDisabled(), true)
+    // A composition in progress is not the draft yet.
+    await composer().evaluate(el => {
+      el.focus(); el.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }))
+      el.value = 'bi'; el.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: 'bi' }))
+    })
+    assert.equal(await send.isDisabled(), true)
+    await composer().evaluate(el => {
+      el.value = '比较'; el.dispatchEvent(new CompositionEvent('compositionend', { data: '比较' }))
+    })
+    await page.waitForFunction(() => !document.querySelectorAll('.send-btn:not(.stop-btn)')[document.querySelectorAll('.send-btn:not(.stop-btn)').length - 1].disabled)
+    await page.waitForTimeout(300)
+    const before = await page.evaluate(() => ({ ...window.__renders }))
+    await composer().pressSequentially('这些论文的方法', { delay: 5 })
+    await page.waitForTimeout(300)
+    const after = await page.evaluate(() => ({ ...window.__renders }))
+    assert.equal((after[host] || 0) - (before[host] || 0), 0, JSON.stringify({ before, after }))
+    assert.equal(await composer().inputValue(), '比较这些论文的方法')
+    // The text typed this way is what gets sent, and clearing it reaches the textarea.
+    await composer().press('Enter'); await count(1)
+    const sent = (await history(0)).filter(m => m.role === 'user').pop()
+    assert.match(JSON.stringify(sent.content), /比较这些论文的方法/)
+    assert.equal(await composer().inputValue(), '')
+    await finish(0, '好的')
+    assert.deepEqual(errors, [])
+  })
+}
+
+test('library: the pin picker filters by title, author and year without re-rendering the chat, and pins move between its tabs', async () => {
+  await page.goto(`${origin}/__queue-test?mode=library&long=6&papers=400&count-renders=1`)
+  await page.waitForFunction(() => window.__test?.mounted)
+  await page.getByText('回答 5', { exact: true }).waitFor()
+  await page.locator('.add-paper-context-btn').click()
+  const search = page.locator('.paper-picker-search'), items = page.locator('.paper-picker-item')
+  await search.waitFor()
+  assert.equal(await page.locator('.paper-picker-tab.active').innerText().then(t => t.replace(/\s+/g, ' ').trim()), '未固定 400')
+  // Rows arrive a page at a time as the list scrolls.
+  assert.equal(await items.count(), 200)
+  await page.locator('.paper-picker-list').evaluate(el => { el.scrollTop = el.scrollHeight })
+  await page.waitForFunction(() => document.querySelectorAll('.paper-picker-item').length === 400)
+  const before = await page.evaluate(() => ({ ...window.__renders }))
+  await search.pressSequentially('attention', { delay: 5 })
+  await page.waitForFunction(() => document.querySelectorAll('.paper-picker-item').length === 1)
+  const after = await page.evaluate(() => ({ ...window.__renders }))
+  assert.equal((after.LibraryChat || 0) - (before.LibraryChat || 0), 0, JSON.stringify({ before, after }))
+  assert.equal(await items.first().locator('.paper-picker-item-title').innerText(), 'Attention Is All You Need')
+  // Authors (any of them, case-insensitive) and years match too; a query never spans two fields.
+  await search.fill('ALAN TURING'); await page.waitForFunction(() => document.querySelectorAll('.paper-picker-item').length === 1)
+  assert.match(await items.first().locator('.paper-picker-item-meta').innerText(), /Yoshua Bengio, Ada Lovelace 等/)
+  await search.fill('2024'); await page.waitForFunction(() => document.querySelectorAll('.paper-picker-item').length === 16)
+  await search.fill('paper 1author'); await page.waitForFunction(() => document.querySelectorAll('.paper-picker-item').length === 0)
+  await page.getByText('暂无匹配文献').waitFor()
+  // Pinning moves a paper to 已固定; clicking it there unpins it.
+  await search.fill('attention'); await items.first().click()
+  await page.waitForFunction(() => document.querySelectorAll('.paper-picker-item').length === 0)
+  await page.locator('.paper-picker-tab', { hasText: '已固定' }).click()
+  assert.equal(await items.count(), 1); await page.getByText('点击取消').waitFor()
+  await page.locator('.paper-picker-close').click()
+  assert.equal(await page.locator('.paper-picker-overlay').count(), 0)
+  // Reopened: an empty search on 未固定, with the pin kept.
+  await page.locator('.add-paper-context-btn').click()
+  assert.equal(await search.inputValue(), '')
+  assert.equal(await page.locator('.paper-picker-tab.active').innerText().then(t => t.replace(/\s+/g, ' ').trim()), '未固定 399')
+  await page.locator('.paper-picker-tab', { hasText: '已固定' }).click()
+  await items.first().click()
+  await page.getByText('还没有固定任何文献').waitFor()
+  assert.deepEqual(errors, [])
+})

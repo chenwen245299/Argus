@@ -58,21 +58,63 @@ export const usePaperTasksStore = defineStore('paperTasks', () => {
   let progressUnlisten: UnlistenFn | null = null
   let progressListening = false
 
-  function setAiSummaryJob(slug: string, patch: Partial<AiSummaryJob>) {
+  // Streamed characters not yet shown. A batch streams several summaries at
+  // once, and replacing the job map per token re-ran every progress computed
+  // (and the toolbar's library-wide ones) hundreds of times a second.
+  const pendingChars = new Map<string, { generated: number; reasoning: number }>()
+  let pendingCharsTimer: ReturnType<typeof setTimeout> | null = null
+  const CHAR_FLUSH_MS = 250
+
+  function mergedJob(slug: string, patch: Partial<AiSummaryJob>): AiSummaryJob {
     const existing = aiSummaryJobs.value[slug]
-    aiSummaryJobs.value = {
-      ...aiSummaryJobs.value,
-      [slug]: {
-        ...existing,
-        ...patch,
-        kind: patch.kind ?? existing?.kind ?? 'summary',
-        stage: patch.stage ?? existing?.stage ?? 'queued',
-        generatedChars: patch.generatedChars ?? existing?.generatedChars ?? 0,
-      },
+    const pending = pendingChars.get(slug)
+    pendingChars.delete(slug)
+    return {
+      ...existing,
+      ...patch,
+      kind: patch.kind ?? existing?.kind ?? 'summary',
+      stage: patch.stage ?? existing?.stage ?? 'queued',
+      // An explicit count (a reset) replaces whatever was still pending.
+      generatedChars: patch.generatedChars ?? (existing?.generatedChars ?? 0) + (pending?.generated ?? 0),
+      ...(patch.reasoningChars === undefined && pending?.reasoning
+        ? { reasoningChars: (existing?.reasoningChars ?? 0) + pending.reasoning }
+        : {}),
     }
   }
 
+  function setAiSummaryJob(slug: string, patch: Partial<AiSummaryJob>) {
+    aiSummaryJobs.value = { ...aiSummaryJobs.value, [slug]: mergedJob(slug, patch) }
+  }
+
+  /** Count streamed characters. The first one moves the job to `ai` at once;
+   *  the running totals follow at most four times a second. */
+  function addAiSummaryChars(slug: string, generated: number, reasoning = 0) {
+    const job = aiSummaryJobs.value[slug]
+    if (!job) return
+    const pending = pendingChars.get(slug) ?? { generated: 0, reasoning: 0 }
+    pending.generated += generated
+    pending.reasoning += reasoning
+    pendingChars.set(slug, pending)
+    if (job.stage !== 'ai') {
+      setAiSummaryJob(slug, { stage: 'ai' })
+      return
+    }
+    pendingCharsTimer ??= setTimeout(flushAiSummaryChars, CHAR_FLUSH_MS)
+  }
+
+  function flushAiSummaryChars() {
+    pendingCharsTimer = null
+    if (!pendingChars.size) return
+    const next = { ...aiSummaryJobs.value }
+    for (const slug of [...pendingChars.keys()]) {
+      if (next[slug]) next[slug] = mergedJob(slug, {})
+      else pendingChars.delete(slug)
+    }
+    aiSummaryJobs.value = next
+  }
+
   function removeAiSummaryJob(slug: string) {
+    pendingChars.delete(slug)
     const { [slug]: _removed, ...rest } = aiSummaryJobs.value
     aiSummaryJobs.value = rest
   }
@@ -129,6 +171,7 @@ export const usePaperTasksStore = defineStore('paperTasks', () => {
     aiMetaStage,
     abstractSlug,
     setAiSummaryJob,
+    addAiSummaryChars,
     removeAiSummaryJob,
     isAiSummaryActive,
     setAiMetaTask,

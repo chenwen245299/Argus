@@ -116,6 +116,12 @@ Tauri retains its HTTP cache across launches, and forcing dependency optimizatio
 can replace chunks without changing their version query. Keep these settings
 so a cached module cannot refer to a removed chunk after a rebuild.
 
+There is deliberately no `manualChunks` entry. Naming a chunk for llamaindex
+pulled Rollup's shared CommonJS helper into that 6 MB file, so `renderMarkdown`
+and `PdfViewer` loaded all of it in every window at startup (60–80 ms of main
+thread in WKWebView). `chunker.ts` imports llamaindex lazily; after a build, no
+chunk should import it statically.
+
 ### Production build
 
 ```bash
@@ -576,6 +582,34 @@ models to use `$...$` / `$$...$$`, reserving backticks for source examples.
 Browser regressions: `node --test scripts/test-markdown-math.mjs` (Playwright
 and Chrome; `ARGUS_TEST_PLAYWRIGHT` can point to a bundled runtime).
 
+**Streaming render cost.** While an answer streams, chat templates read only the
+throttled `displayContent` / `displayReasoning` copies (`shownText` in `AiTab.vue`),
+never `content`: one template read of `content` re-renders the whole conversation
+on every token. Summary-generation progress goes through
+`paperTasks.addAiSummaryChars`, which moves a job to `ai` on its first delta and
+publishes counts at most every 250 ms; stage changes and resets apply or drop the
+pending counts (`scripts/test-paper-task-progress.mjs`). Status dots animate only
+`opacity`/`transform` (the halo is a scaled `::after`), never `box-shadow`, and
+always-visible panels over scrolling content use opaque fills rather than
+`backdrop-filter`. Sidebar panels keep a fixed width while their box slides.
+Glows follow the same rule: a static `box-shadow` on a pseudo-element whose
+opacity animates (the AI-hub button's glow sits on `.ai-hub-wrap`, because the
+button clips its overflow), and the paper-AI model-variant halo is a scaled ring.
+
+**Typing does not re-render the chat.** The composer textareas in paper AI,
+library chat and canvas chat bind with `v-draft="draft"` (`utils/draftInput.ts`,
+`draft = { text: input }`), not `v-model`: a template read of the draft made the
+whole conversation re-render on every keystroke (3–5 ms per key at 40 turns,
+growing with length; now ~0.1 ms). Like `v-model`, it leaves the ref alone while
+an IME composition is open, and programmatic writes (send, queue edits, drafts)
+reach the textarea through a watcher. `ContextMeter` takes a `draft` getter and
+adds the draft estimate itself, so the host template never reads the text either.
+Library chat's pin manager is `PaperPickerDialog.vue` for the same reason; it
+sorts once per opening, matches a lowercased title/authors/year index and adds
+rows 200 at a time as its list scrolls. Regressions: the render-count, IME and
+picker cases at the end of `scripts/test-chat-queue-browser.mjs` (Vue's
+development devtools hook counts component updates).
+
 **Messages during generation.** `AiTab.vue` (sidebar and standalone) and
 `LibraryChat.vue` share `utils/chatSendQueue.ts` and `ChatMessageQueue.vue`.
 Enter or the send button queues while busy; Cmd/Ctrl+Enter or a queued row's
@@ -707,6 +741,27 @@ status/related-link state and row identities. `MetadataTab` saved events carry t
 original slug/root so late results cannot update a different paper or library.
 The backend metadata cache uses nanosecond mtimes, invalidating legacy second-based
 stamps once and detecting rapid consecutive edits within the same second.
+`paper::find_paper_dir` remembers where each paper inside a collection was found
+(refreshed by every full walk; an entry is used only while that folder still
+holds the paper's `meta.json` and no collection folder on its path has become a
+symlink, which the walk never follows). Without it, each lookup of such a paper walked
+the whole tree, several times per paper per scan: 2 000 papers in collections
+took 42 s per scan, now 0.17 s (`scan_bench`, `--ignored`). A scan whose index
+is unchanged does not rewrite `index.json` (each write is a sync upload); papers
+without `.status.json` therefore report an empty `last_updated` rather than
+"now". Focus reloads keep identical highlights/reading state and collection
+trees, so open viewers and tree rows do not rebuild. `open_library` emits
+`library-changed` only when the root actually changes: every window opens the
+current library on start, and that event stopped library-chat answers.
+`MainView` keeps `PaperList` mounted (`v-show`) once it has been shown, so
+opening a paper and coming back keeps its rows, scroll position and selection
+without re-reading every canvas's note titles; a launch that restores a paper
+tab does not build it. Its `shown` prop closes its teleported context menus when
+it is hidden, and canvas note titles are re-read per row when that row's
+`meta_mtime` changes (all rows for another library).
+`open_library` (which every window calls on start) removes `importing_*` folders
+without `meta.json` as leftovers of interrupted imports, but never one a running
+`PendingLocalImport` in this process holds.
 Regressions: `scripts/test-paper-index.mjs` and
 `scripts/test-library-refresh-browser.mjs` (real list/scroller/stores, simulated
 timer polls, mock disk, DOM mutations, multi-selection, large scrolled lists,
@@ -721,6 +776,59 @@ regenerating an answer starts collapsed again. Library chat keeps an opt-in
 `expandedReasoning` set per answer; paper AI uses initially closed `<details>`.
 
 `snippetLibrary.ts`, `translationHistory.ts`, and `update.ts` are reactive helper modules, not Pinia stores.
+
+**Tab overview (标签总览).** `TabOverview.vue`, mounted by `TabBar.vue`, shows
+every open tab as a card below the title bar: the title-bar button left of the
+right-sidebar toggle or ⇧⌘\\ (Ctrl+Shift+\\ on Windows; Safari's "Show All Tabs",
+matched by `KeyboardEvent.code`) toggles it. It takes no room while closed.
+Cards follow the strip's order, home card first, and each tab group is its own
+tinted section labelled like its strip chip, so tabs in collapsed groups are
+reachable without expanding them. Every card has the same fixed width and a
+two-line title box; sections are as wide as their cards, so small groups sit
+side by side and a row's cards line up. A key legend runs along the bottom.
+Clicking a tab in the strip above switches to it and closes the overview. Typing filters by title or group
+name (NFKC, case-insensitive, every word must match). ↑/↓ move by visual row,
+←/→ only while the search is empty, Tab/Shift+Tab in order, Enter opens, Esc
+closes. Clicking empty space inside it does nothing and keeps focus in the
+search field; it closes only through Esc, its × button, the title-bar button /
+shortcut or choosing a tab. A card's × or middle click closes that tab and
+keeps the overview open. Plain keys stop at the overlay so the reader underneath never sees them;
+modifier shortcuts still reach the window, except ⌘F/⌘G, which select its own
+search (the hidden reader would open its search and take the focus). An Enter
+with keyCode 229 (WebKit's IME commit) opens nothing. Clicking the strip above
+(folding a group, a tab's ×) returns the focus to its search unless it went to
+another field or window, so Esc keeps working. Icon/label/group colours come from
+`utils/tabDisplay.ts`, shared with the tab strip.
+Thumbnails come from `utils/tabSnapshots.ts`. Each mounted `PdfViewer` registers
+a capture that copies the visible part of its `.pdf-canvas` bitmaps (blank paper
+for unrendered `.page-wrapper` boxes) into a 480-px canvas: it runs when the tab
+goes to the background, in the pre-flush watcher while still laid out, and for
+the active tab when the overview opens. It never renders or reads from disk.
+PDF tabs not shown this session have no viewer, so page 1 is rendered once
+through `render_page_png` (72 dpi, two at a time); a real capture always wins,
+and results for another library are discarded. Images are session-only JPEG
+blob URLs keyed by root + tab key, revoked when their tab closes. Dark themes
+invert them with the page filter (`.tab-overview-page` in `themes.css`).
+Other tabs get drawn previews in theme colours (`utils/tabPreviews.ts`), never
+inverted: a Markdown note's opening (`get_library_note`, images left out,
+through `renderMarkdown`) and a canvas miniature (`get_canvas`: paper cards,
+text, shapes, lines and orthogonal edges as SVG; only colour values reach a
+style, only raster `data:` images are drawn). Both are read again on every
+opening, three at a time, and discarded with their tab or library. The home
+card lists the first rows of the current list (same nav/tag filter as
+`PaperList`, newest first), writing tabs their papers and snippet tabs their
+snippets. Previews are laid out at twice the card width and `zoom: 0.5`.
+Ebooks keep their icon. Regressions:
+`scripts/test-tab-overview-browser.mjs` (real TabBar/overview/stores) and the
+capture cases in `scripts/test-pdf-scroll-browser.mjs` (real viewer), both
+also run in the system WKWebView through `scripts/webview-eval.mjs`.
+
+**Tab strip centring.** Whenever the active tab changes (a click, the overview,
+any `switchTab`), `scrollActiveTabIntoView` in `TabBar.vue` scrolls the strip so
+the tab's centre meets the strip's centre, clamped at both ends. It glides
+(instant under reduced motion and on mount, where a restored tab may be far
+off) and re-centres after a group's fold animation. Regressions: the strip cases
+in `scripts/test-tab-overview-browser.mjs`, in Chrome and the system WKWebView.
 
 **Pinned collections.** `Collection.pinned` (default false for older libraries)
 is stored alongside the tree in `.argus/collections.json`. `LeftSidebar` shows
@@ -1403,6 +1511,16 @@ re-sends the same prefix every 5 minutes with `max_tokens: 1`.
   approval controls remain with the owning window and the flag is never saved
   in conversation history. Shared generating/cache tokens remain
   `--status-generating` / `--status-cache-warm`.
+  Approvals are shown only in their own conversation (`utils/writeApprovals.ts`).
+  A request that arrives for a conversation inside a folded branch unfolds it,
+  so the orange row is visible. The paper AI sidebar's history lists only the
+  current paper, so a request from another paper's answer shows a notice above
+  the composer naming that paper; its button opens the paper (`argus-open-paper`)
+  and selects the waiting conversation. Canvas chat draws a canvas edit only while
+  its card is the one on screen (another conversation takes it down; returning
+  redraws it; a queued second edit is drawn once the first is answered).
+  `CanvasPanel`'s request watcher is `flush: 'sync'` so an answered edit's
+  apply/discard is never coalesced away by the next edit's preview.
   Both paper AI history lists track live stream owners rather than their saved snapshots.
 
 **External MCP servers (`mcp/client.rs`).** Users can point agent mode at other
@@ -1619,6 +1737,8 @@ Two engines draw a page, and **a page's bitmap is always derived from its CSS bo
 - Explicitly zero removed, superseded and cancelled canvas backing stores, including detached canvases; merely removing their DOM nodes can retain large GPU allocations until WebKit GC. Track partially decoded operator lists as well as successful renders, and do not let an asynchronous cleanup reclaim a page a new render has claimed. Regressions: `scripts/test-page-render-policy.mjs` and `scripts/test-pdf-scroll-browser.mjs` (real viewer/worker, synthetic PDFs; optional `ARGUS_TEST_PDF` for a local scanned book).
 - A hidden viewer plans nothing and keeps its canvases. On show it restores the scroll position first, then re-checks every mounted page against `(scale, dpr)` (a zoom while hidden leaves a stretched stale bitmap otherwise) and renders only what is missing. A tab that finishes loading while hidden defers `fitWidth` / `restorePosition` until it is shown (`scrollTop` cannot be set on a `display:none` box).
 - `renderingPages`, `inflightRenders` and the generation counter keep their meaning; never clear `renderingPages`.
+- The custom scroll thumbs keep only their visibility reactive; size and offset are written to the elements directly. Binding them in the template re-rendered the whole viewer (page list included) on every scroll event and pointer move.
+- The scroll container's wheel listener is passive. A non-passive one makes WebKit hold the first wheel event of each scroll gesture for the main thread, so scrolling waited on page rendering. On macOS the cancelling ⌘/Ctrl+wheel zoom listener is attached only while ⌘ or Ctrl is held (pinch arrives as gesture events); elsewhere a pinch is ctrl+wheel without a key press, so it stays attached. A ⌘/Ctrl wheel with no key event seen (pressed while another window had focus) zooms and arms it; a plain wheel disarms it, since no keyup comes either. A viewer saves its overview thumbnail only under the library it was shown in. Regression: the wheel case in `scripts/test-pdf-scroll-browser.mjs` reads the real listeners through the DevTools protocol.
 - **pdf.js must run on whatever WebKit the Mac has.** A Tauri window is the system WKWebView, so
   two Macs on different macOS/Safari versions run the same build differently. `PdfViewer.vue` and
   `sections.ts` import `pdfjs-dist/legacy/build/pdf.mjs` (and `legacy/web/pdf_viewer.mjs`), never
@@ -2055,6 +2175,7 @@ The command surface is large (~100+ commands). See `src-tauri/src/commands.rs` f
 ### Rust
 
 - Keep blocking I/O and CPU-heavy work off the Tauri async runtime by using `spawn_blocking` (already used for PDF extraction, metadata, search indexing, and vector writes).
+- A `#[tauri::command]` declared as a plain `fn` runs on the **main thread** and freezes the whole UI while it works. Commands that touch files use `async fn` or `#[tauri::command(async)]` (the thread pool). The main thread used to serialize them, so a read-modify-write needs its own lock once moved (see `save_activity_log`, `patch_library_ui_state`).
 - Validate any user-provided path segment with the helpers in `path_guard.rs`.
 - Do not store plaintext API keys; use `ai_manager.rs` encryption helpers.
 
@@ -2083,6 +2204,21 @@ The command surface is large (~100+ commands). See `src-tauri/src/commands.rs` f
   uses real settings plus standalone/sidebar composers in separate browser
   pages to verify immediate model availability, selected-model fallback,
   preserved drafts and uninterrupted generation with local desktop mocks.
+- Tab overview: `node --test scripts/test-tab-overview-browser.mjs` mounts the
+  real tab bar, overview and Pinia stores with desktop mocks: groups (collapsed
+  included), thumbnails/page-1 fallback, note/canvas/list previews, search,
+  keyboard, closing, backdrop,
+  English/dark/narrow layouts and library switches. On macOS one case runs the
+  same page in the system WKWebView via `scripts/webview-eval.mjs`, a reusable
+  runner (`test-webview-eval.m`, compiled with `xcrun clang` into a temporary
+  directory) that disables occlusion pausing for its off-screen window.
+- Paper-analysis models: 设置 → AI 随航 → 论文分析 has a 统一设置 card that
+  writes one provider/model into all six task pairs (translate, title,
+  metadata, abstract, summary, sections) in a single save; there is no stored
+  global value, so a later per-task change shows the card as 各项不同.
+  `node --test scripts/test-extraction-bulk-model.mjs` (Playwright) mounts the
+  real panel with desktop mocks: bulk/mixed state, failed saves, English and
+  narrow layouts.
 - Library search: `node --test scripts/test-library-search.mjs` covers debouncing,
   immediate Enter, request coalescing, stale successes/errors, IME and the real
   toolbar's clear/navigation/library scope. `cargo test --lib search::tests`

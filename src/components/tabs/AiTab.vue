@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vDraft, type DraftHolder } from '../../utils/draftInput'
 import { modelOffer, modelSizeLabel } from '../../utils/modelOffers'
 import { soclaasLogo } from '../../utils/soclaas'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowReactive, watch } from 'vue'
@@ -6,7 +7,7 @@ import { storeToRefs } from 'pinia'
 import { Icon } from '@iconify/vue'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { modelHasVision, modelHasVideo, modelHasAudio, useAiStore, type ModelOption } from '../../stores/ai'
 import ProviderBalanceTag from '../ProviderBalanceTag.vue'
@@ -18,13 +19,15 @@ import ChatBranchToggle from '../ChatBranchToggle.vue'
 import { useConversationBranches } from '../../composables/useConversationBranches'
 import { cloneBranchRecords, branchImageFiles } from '../../utils/chatBranches'
 import { beginChatRun, applyRunUsage, conversationChatRuns, legacyChatRun, recordCompactionUsage, type ChatRun } from '../../utils/chatRunStats'
-import { applyContextCheckpoint, historyFingerprint, withContextDraft, type ContextUsage, type PreparedContext } from '../../utils/chatContext'
+import { applyContextCheckpoint, historyFingerprint, type ContextUsage, type PreparedContext } from '../../utils/chatContext'
+import { awaitingApprovalElsewhere, withoutWrite, writesForConversation } from '../../utils/writeApprovals'
 import ServerToolTraceCard from '../ServerToolTraceCard.vue'
 import { mergeServerToolTrace, persistableServerToolTrace } from '../../utils/serverToolTrace'
 import { useSettingsStore } from '../../stores/settings'
 import { useThinkingStore } from '../../stores/thinking'
 import { soclaasReasoningEfforts, resolveReasoningEffort, standardReasoningLevel } from '../../utils/reasoning'
 import { useReaderStore } from '../../stores/reader'
+import { useLibraryStore } from '../../stores/library'
 import { beginDragSelectionGuard, endDragSelectionGuard } from '../../utils/dragSelectionGuard'
 import type {
   ChatContentPart, ChatMessage, ImageDetail, PaperMeta, AgentWritePreview, ServerToolTrace,
@@ -112,6 +115,9 @@ const branching = ref(false)
 const branchError = ref('')
 watch(() => activeConversation.value?.id, () => { branchError.value = '' })
 const input = ref('')
+// The composer binds through this holder so typing never re-renders the conversation.
+const draft: DraftHolder = { text: input }
+const contextDraft = () => ({ text: input.value, attachments: attachments.value })
 const attachments = ref<Attachment[]>([])
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const messagesEl = ref<HTMLElement | null>(null)
@@ -260,6 +266,11 @@ let panelResizeObserver: ResizeObserver | null = null
  */
 const SPEED_MIN_WIDTH = 380
 const showAnswerSpeed = computed(() => props.standalone || panelWidth.value >= SPEED_MIN_WIDTH)
+// Through a computed so that resizing (a sidebar sliding open, a divider drag)
+// re-renders the panel only when the layout actually switches, not per pixel.
+const compactHeader = computed(() => props.standalone
+  ? panelWidth.value < 480
+  : panelWidth.value < (locale.value.startsWith('zh') ? 300 : 400))
 
 // Copy state for message actions
 const copiedIds = ref(new Set<string>())
@@ -269,25 +280,74 @@ const editingNodeId = ref<string | null>(null)
 const editingText = ref('')
 
 // ── Agent write confirmations ────────────────────────────────────────────────
-// The agent's one writing tool (create_paper_note) parks its request in the
-// backend and waits. The card above the composer shows the first one; the rest
-// queue behind it, since several models can be answering at once. Nothing is
-// written until answerWrite sends an approval back — the backend defaults every
-// other outcome (timeout, stop, this view closing) to "do not write".
-interface PendingWrite { requestId: string; preview: AgentWritePreview; answerId: string }
+// The agent's writing tools park their request in the backend and wait. Each
+// request belongs to the conversation whose answer asked for it (`convId`), not
+// to the one that happens to be open: a guided reading can ask to mark the PDF
+// while the user reads another conversation. The card above the composer shows
+// the open conversation's first request; the rest queue behind it, since several
+// models and conversations can be answering at once. Nothing is written until
+// answerWrite sends an approval back — the backend defaults every other outcome
+// (timeout, stop, this view closing) to "do not write".
+interface PendingWrite { requestId: string; preview: AgentWritePreview; answerId: string; convId: string }
 const pendingWrites = ref<PendingWrite[]>([])
-const currentWrite = computed<PendingWrite | null>(() => pendingWrites.value[0] ?? null)
+const visibleWrites = computed(() => writesForConversation(pendingWrites.value, activeConversation.value?.id))
+const currentWrite = computed<PendingWrite | null>(() => visibleWrites.value[0] ?? null)
 const awaitingApprovalConvIds = computed(() => {
   const pendingAnswers = new Set(pendingWrites.value.map(write => write.answerId))
   return new Set([...streamOwners].filter(([id, owner]) => owner.origin ? owner.awaitingApproval : pendingAnswers.has(id))
     .map(([, owner]) => owner.conv.id))
 })
+// The sidebar's history is a panel, so its button carries the orange dot when
+// another conversation of this paper is waiting for an answer.
+const approvalWaitingInHistory = computed(() => awaitingApprovalElsewhere(
+  awaitingApprovalConvIds.value, activeConversation.value?.id, new Set(conversations.value.map(conv => conv.id))))
+
+// A request from an answer about another paper waits in that paper's
+// conversation, which this panel is not showing — and the history list here is
+// this paper's, so no dot points to it either. Only this window can answer it,
+// and the backend refuses it after 30 minutes: say so, with a way there.
+const libraryStore = useLibraryStore()
+const otherPaperWrite = computed(() => {
+  for (const write of pendingWrites.value) {
+    const owner = streamOwners.get(write.answerId)
+    if (owner && owner.slug !== props.slug) {
+      const title = libraryStore.papers.find(paper => paper.slug === owner.slug)?.title || owner.slug
+      return { slug: owner.slug, convId: write.convId, title }
+    }
+  }
+  return null
+})
+// Opened from that notice: select the waiting conversation once its paper's
+// conversations have loaded here.
+let openAfterLoad: { slug: string; convId: string } | null = null
+function goToOtherPaperWrite() {
+  const target = otherPaperWrite.value
+  if (!target) return
+  openAfterLoad = { slug: target.slug, convId: target.convId }
+  void emitTo('main', 'argus-open-paper', { slug: target.slug, title: target.title, root: syncLibraryRoot ?? undefined })
+    .catch(() => { openAfterLoad = null })
+}
+function openWaitingConversationAfterLoad(slug: string) {
+  const target = openAfterLoad
+  if (!target || target.slug !== slug) return
+  openAfterLoad = null
+  if (conversations.value.some(conv => conv.id === target.convId)) {
+    openConversation(target.convId)
+    return
+  }
+  const live = liveConversationById(target.convId)
+  if (!live) return
+  selectionRevision++
+  activeConversation.value = live
+  activeAnswerTabs.value = {}
+}
 
 function answerWrite(approved: boolean, passageColors?: string[]) {
+  // Only ever the open conversation's own request.
   const pending = currentWrite.value
   if (!pending) return
   // Drop it from the queue first so the button can't answer the same request twice.
-  pendingWrites.value = pendingWrites.value.slice(1)
+  pendingWrites.value = withoutWrite(pendingWrites.value, pending.requestId)
   broadcastStreamUpdate(pending.answerId)
   invoke('resolve_agent_write', { requestId: pending.requestId, approved, passageColors: approved ? passageColors ?? null : null }).catch(() => {})
 }
@@ -296,7 +356,7 @@ function answerWrite(approved: boolean, passageColors?: string[]) {
  *  waiting for it (timeout, or the generation was stopped). */
 function dismissWrite(requestId: string) {
   const answerId = pendingWrites.value.find(write => write.requestId === requestId)?.answerId
-  pendingWrites.value = pendingWrites.value.filter(w => w.requestId !== requestId)
+  pendingWrites.value = withoutWrite(pendingWrites.value, requestId)
   if (answerId) broadcastStreamUpdate(answerId)
 }
 
@@ -940,6 +1000,7 @@ async function loadConversations(slug: string) {
   await importLegacyHistory(slug, root)
   if (props.slug !== slug || syncLibraryRoot !== root) return
   restoreSession(slug)
+  openWaitingConversationAfterLoad(slug)
   initialSyncSelectionRevision = selectionRevision
   if (syncLibraryRoot) void paperAiSync.send({ kind: 'request', root: syncLibraryRoot, slug, select: true })
 }
@@ -1552,7 +1613,7 @@ function paperContextArguments(conv: Conversation, model: Pick<ModelOption, 'pro
 function paperContextDisplay(model: ModelOption): ContextUsage | null {
   const usage = activeConversation.value?.contextStates?.[modelKey(model)]?.usage
   if (!usage || usage.providerId !== model.providerId || usage.modelId !== model.modelId) return null
-  return withContextDraft(usage, input.value, attachments.value)
+  return usage
 }
 function legacyPaperRuns(conv: Conversation): ChatRun[] {
   return conv.nodes.flatMap(n => n.role === 'assistantGroup' ? n.answers : [])
@@ -1940,6 +2001,12 @@ function reasoningText(a: AssistantAnswer) {
   return (a.streaming ? a.displayReasoning ?? a.reasoningContent : a.reasoningContent) ?? ''
 }
 
+/** The text on screen. While streaming the template must read only the
+ *  throttled copy: reading `content` re-renders the whole panel per token. */
+function shownText(a: AssistantAnswer) {
+  return a.streaming ? a.displayContent ?? a.content : a.content
+}
+
 // Clear every pending throttle timer (used on session switch / unmount so
 // scheduled renders don't fire against a stale/torn-down conversation).
 function clearAllStreamRenderTimers() {
@@ -2139,7 +2206,11 @@ async function streamAnswerImpl(
     (event) => {
       const p = event.payload
       if (!p?.requestId || !p.preview) return
-      pendingWrites.value = [...pendingWrites.value, { requestId: p.requestId, preview: p.preview, answerId: answer.id }]
+      // Bound to the conversation that owns this answer (pinned above), so the
+      // card waits there even if the user has opened another conversation.
+      pendingWrites.value = [...pendingWrites.value, { requestId: p.requestId, preview: p.preview, answerId: answer.id, convId: owner.id }]
+      // Its history row carries the orange dot: a folded branch would hide it.
+      if (props.slug === owner.slug) revealBranch(owner.id)
       broadcastStreamUpdate(answer.id)
     },
   )
@@ -2825,7 +2896,7 @@ onUnmounted(() => {
           <div class="header-actions">
             <GuidedReadingButton
               :key="`${syncLibraryRoot}:${props.slug}`"
-              :compact="props.standalone ? panelWidth < 480 : panelWidth < (locale.startsWith('zh') ? 300 : 400)"
+              :compact="compactHeader"
               :disabled="!canStartGuidedReading"
               @start="startGuidedReading"
             />
@@ -2835,8 +2906,9 @@ onUnmounted(() => {
             <button v-if="!props.standalone" class="icon-btn" title="在独立窗口打开" @click="openPopupWindow">
               <Icon icon="fluent:open-24-regular" width="14" height="14" />
             </button>
-            <button class="icon-btn" :class="{ 'window-history-button': props.standalone }" title="对话历史" @click="showHistory = true">
+            <button class="icon-btn history-btn" :class="{ 'window-history-button': props.standalone }" title="对话历史" @click="showHistory = true">
               <Icon icon="fluent:chat-24-regular" width="16" height="16" />
+              <span v-if="approvalWaitingInHistory" class="history-approval-dot" :title="t('chat.statusAwaitingApproval')" />
             </button>
           </div>
         </header>
@@ -3096,23 +3168,23 @@ onUnmounted(() => {
                   <summary class="reasoning-summary">
                     <Icon class="reasoning-chevron" icon="fluent:chevron-right-24-regular" width="11" height="11" />
                     思考过程
-                    <span v-if="answer.streaming && !answer.content" class="reasoning-live-dot" />
+                    <span v-if="answer.streaming && !shownText(answer)" class="reasoning-live-dot" />
                   </summary>
                   <pre class="reasoning-body">{{ reasoningText(answer) }}</pre>
                 </details>
 
                 <div
                   class="answer-body markdown-body"
-                  :class="{ pending: answer.streaming && !answer.content && !reasoningText(answer) }"
+                  :class="{ pending: answer.streaming && !shownText(answer) && !reasoningText(answer) }"
                 >
                   <ChatAnswerBody
-                    :content="answer.streaming ? answer.displayContent ?? answer.content : answer.content"
+                    :content="shownText(answer)"
                     :streaming="answer.streaming"
                     :conversation-id="activeConversation?.id ?? null"
                     :steps="answer.steps"
                     @open="previewImage = $event"
                   />
-                  <div v-if="answer.streaming && !answer.content && !reasoningText(answer)" class="thinking-placeholder">{{ answer.withReasoning ? '正在思考…' : '生成中…' }}</div>
+                  <div v-if="answer.streaming && !shownText(answer) && !reasoningText(answer)" class="thinking-placeholder">{{ answer.withReasoning ? '正在思考…' : '生成中…' }}</div>
                   <ServerToolTraceCard :trace="answer.serverTools" />
                   <!-- An end-to-end speech model's spoken reply. The text above is
                        its transcript, so this is an addition, not the answer. -->
@@ -3201,10 +3273,15 @@ onUnmounted(() => {
           <WriteConfirmCard
             :key="currentWrite.requestId"
             :preview="currentWrite.preview"
-            :queued="pendingWrites.length - 1"
+            :queued="visibleWrites.length - 1"
             @approve="answerWrite(true, $event)"
             @reject="answerWrite(false)"
           />
+        </div>
+        <div v-else-if="otherPaperWrite" class="other-paper-approval" role="status">
+          <span class="other-paper-approval-dot" />
+          <span class="other-paper-approval-text">{{ t('chat.approvalOtherPaper', { title: otherPaperWrite.title }) }}</span>
+          <button type="button" class="other-paper-approval-go" @click="goToOtherPaperWrite">{{ t('chat.approvalGoTo') }}</button>
         </div>
 
         <ChatMessageQueue
@@ -3265,7 +3342,7 @@ onUnmounted(() => {
           </div>
           <textarea
             ref="textareaEl"
-            v-model="input"
+            v-draft="draft"
             class="composer-input"
             rows="1"
             placeholder="问这篇论文里的任何问题…"
@@ -3357,7 +3434,7 @@ onUnmounted(() => {
             <span v-if="activeConversation" class="paper-context-meters">
               <ChatConversationCost v-if="props.standalone" :runs="paperRuns" />
               <ContextMeter v-for="model in selectedModels" :key="`${activeConversation.id}:${modelKey(model)}`"
-                :usage="paperContextDisplay(model)" :busy="composerBusy" :compacting="paperContextCompacting"
+                :usage="paperContextDisplay(model)" :draft="contextDraft" :busy="composerBusy" :compacting="paperContextCompacting"
                 :label="selectedModels.length > 1 ? model.displayName : undefined"
                 :error="contextErrors[paperContextId(activeConversation, model)]" :notice="contextNotices[paperContextId(activeConversation, model)]"
                 @inspect="inspectPaperContext" @compact="compactPaperContext(model)" />
@@ -3661,9 +3738,9 @@ onUnmounted(() => {
   border: 1px solid var(--border-default);
   border-radius: 12px;
   color: var(--text-primary);
-  background: color-mix(in srgb, var(--bg-primary) 90%, transparent);
-  backdrop-filter: blur(18px) saturate(1.35);
-  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  /* Opaque, no backdrop blur: it floats over the message list, and a blur
+     there is recomputed on every streamed frame and every scroll. */
+  background: var(--bg-primary);
   box-shadow: 0 8px 24px rgba(0, 0, 0, .12);
 }
 .model-trigger:hover { background: var(--bg-hover); }
@@ -3717,6 +3794,20 @@ onUnmounted(() => {
   color: var(--accent);
   border-color: var(--border-default);
   background: var(--bg-hover);
+}
+.history-btn { position: relative; }
+/* Another conversation's write is waiting for approval; same colour and breath
+   as its dot in the history list. */
+.history-approval-dot {
+  --conv-pulse-color: var(--status-awaiting-approval);
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--conv-pulse-color);
+  animation: conv-breathe 1.5s ease-in-out infinite;
 }
 
 .model-menu {
@@ -4090,6 +4181,7 @@ onUnmounted(() => {
   font-weight: 650;
 }
 .live-dot {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -4180,7 +4272,8 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  overflow: hidden;
+  /* No overflow clip: the 20 px logo fits, and the streaming ring sits outside. */
+  position: relative;
   transition: border-color .12s ease, background .12s ease, box-shadow .12s ease;
 }
 .variant-btn:hover {
@@ -4196,24 +4289,37 @@ onUnmounted(() => {
 .variant-btn.streaming {
   /* Breathing, not a one-shot ripple: a model can still be answering while a
      different variant is on screen, so this has to read as "ongoing" at a
-     glance. Halo and icon share the timing so they pulse as one. */
-  animation: variant-halo 1.6s ease-in-out infinite;
+     glance. Halo and icon share the timing so they pulse as one. The halo is
+     a ring that scales and fades (compositor only); an animated box-shadow
+     repainted on the main thread every frame of every answer. */
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.variant-btn.streaming::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  border: 2px solid color-mix(in srgb, var(--accent) 38%, transparent);
+  pointer-events: none;
+  animation: variant-halo 1.6s ease-in-out infinite;
 }
 .variant-btn.streaming .variant-logo,
 .variant-btn.streaming .variant-letter {
   animation: variant-breathe 1.6s ease-in-out infinite;
 }
+/* As the old box-shadow did: no ring at the edge, a faint one halfway out,
+   gone at full size (5 px past a 26 px button), then back. */
 @keyframes variant-halo {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 38%, transparent); }
-  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 0%, transparent); }
+  0%, 100% { opacity: 0; transform: scale(1); }
+  25%, 75% { opacity: 0.5; transform: scale(1.19); }
+  50% { opacity: 0; transform: scale(1.38); }
 }
 @keyframes variant-breathe {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.4; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .variant-btn.streaming,
+  .variant-btn.streaming::after,
   .variant-btn.streaming .variant-logo,
   .variant-btn.streaming .variant-letter {
     animation: none;
@@ -4752,6 +4858,7 @@ onUnmounted(() => {
 /* Orange while awaiting approval, green while generating, blue for warm cache. */
 .conv-pulse,
 .conv-cache-dot {
+  position: relative;
   display: inline-block;
   width: 6px;
   height: 6px;
@@ -4767,19 +4874,40 @@ onUnmounted(() => {
 }
 .conv-pulse.awaiting-approval { --conv-pulse-color: var(--status-awaiting-approval); }
 @keyframes conv-breathe {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--conv-pulse-color) 55%, transparent); }
-  50% { opacity: 0.45; box-shadow: 0 0 0 4px transparent; }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
 .conv-cache-dot {
   background: var(--status-cache-warm);
   animation: conv-cache-breathe 2.4s ease-in-out infinite;
 }
 @keyframes conv-cache-breathe {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-cache-warm) 45%, transparent); }
-  50% { opacity: 0.4; box-shadow: 0 0 0 4px transparent; }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+/* The halo is a ring scaled and faded on the compositor. Animating box-shadow
+   repainted on the main thread every frame, for as long as a dot is shown (the
+   cache dot breathes for up to an hour). */
+.conv-pulse::after,
+.conv-cache-dot::after,
+.live-dot::after,
+.history-approval-dot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: inherit;
+  animation: dot-ring 1.5s ease-in-out infinite;
+  pointer-events: none;
+}
+.conv-cache-dot::after { animation-duration: 2.4s; }
+@keyframes dot-ring {
+  0%, 100% { transform: scale(1); opacity: .5; }
+  50% { transform: scale(2.3); opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .conv-pulse, .conv-cache-dot, .live-dot { animation: none; }
+  .conv-pulse, .conv-cache-dot, .live-dot, .history-approval-dot { animation: none; }
+  .conv-pulse::after, .conv-cache-dot::after, .live-dot::after, .history-approval-dot::after { animation: none; opacity: 0; }
 }
 .agent-step-server {
   flex-shrink: 0;
@@ -4920,6 +5048,11 @@ onUnmounted(() => {
 }
 .history-branch-icon { color: var(--accent); vertical-align: -2px; margin-right: 4px; }
 .branch-label { color: var(--accent); }
+.other-paper-approval { display: flex; align-items: center; gap: 8px; padding: 7px 10px; margin-bottom: 8px; border: 1px solid color-mix(in srgb, var(--status-awaiting-approval) 45%, var(--border-default)); border-radius: var(--radius-md); background: var(--bg-secondary); font-size: 12px; color: var(--text-primary); }
+.other-paper-approval-dot { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--status-awaiting-approval); }
+.other-paper-approval-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.other-paper-approval-go { flex-shrink: 0; padding: 3px 10px; border: 1px solid var(--border-default); border-radius: var(--radius-pill); background: var(--bg-primary); color: var(--accent); font-size: 12px; cursor: pointer; }
+.other-paper-approval-go:hover { background: var(--bg-hover); }
 .branch-error { color: var(--text-primary); font-size: 12px; padding: 8px 12px; margin-bottom: 8px; border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--bg-secondary); }
 .history-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .history-item:hover { background: var(--bg-hover); }

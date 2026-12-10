@@ -172,7 +172,11 @@ export const useCollectionsStore = defineStore('collections', () => {
     const revision = ++loadRevision
     try {
       const loaded = await invoke<CollectionsFile>('get_collections', { expectedRoot: root })
-      if (root === library.currentPath && revision === loadRevision) file.value = loaded
+      if (root !== library.currentPath || revision !== loadRevision) return
+      // Reloaded on every sidebar focus. An identical tree must keep its objects,
+      // or every collection row and the deep assignment watchers run again.
+      if (JSON.stringify(loaded) === JSON.stringify(file.value)) return
+      file.value = loaded
     } catch (e) {
       console.error('Failed to load collections:', e)
     }

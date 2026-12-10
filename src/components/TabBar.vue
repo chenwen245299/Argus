@@ -1,14 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import type { UnlistenFn } from '@tauri-apps/api/event'
-import { useReaderStore, TAB_GROUP_COLORS, tabKind, type Tab, type TabGroup, type TabGroupColor } from '../stores/reader'
+import { useReaderStore, TAB_GROUP_COLORS, type Tab, type TabGroup, type TabGroupColor } from '../stores/reader'
 import { useSelectionStore } from '../stores/selection'
 import { useCollectionsStore } from '../stores/collections'
-import { libraries as snippetLibraries } from '../stores/snippetLibrary'
-import { titleInitialCaps } from '../utils/text'
+import { tabEmoji, tabIcon, tabLabel } from '../utils/tabDisplay'
+import TabOverview from './TabOverview.vue'
 
 const { t } = useI18n()
 const reader = useReaderStore()
@@ -24,32 +24,26 @@ const emit = defineEmits<{
   'toggle-left-sidebar': []
 }>()
 
-/** Per-kind tab chrome. Feature tabs used to be three hand-written blocks; they
- *  now render through the same path as paper tabs, so this is the only place
- *  their appearance differs. */
-const TAB_ICONS: Record<string, string> = {
-  paper: 'fluent:document-24-regular',
-  canvas: 'fluent:share-android-24-regular',
-  snippets: 'fluent:folder-24-regular',
-  writing: 'fluent:document-text-24-regular',
-}
-
-function iconFor(tab: Tab) {
-  return TAB_ICONS[tabKind(tab)] ?? TAB_ICONS.paper
-}
-
-/** A snippet library with a custom emoji shows it in place of the folder icon. */
-function emojiFor(tab: Tab): string | null {
-  if (tabKind(tab) !== 'snippets') return null
-  return snippetLibraries.value.find(lib => lib.id === tab.refId)?.emoji ?? null
-}
-
-function labelFor(tab: Tab) {
-  return tabKind(tab) === 'paper' ? titleInitialCaps(tab.title) : tab.title
-}
+// Per-kind tab chrome, shared with the tab overview (utils/tabDisplay).
+const iconFor = tabIcon
+const emojiFor = tabEmoji
+const labelFor = tabLabel
 
 function isActive(tab: Tab) {
   return tab.slug === reader.activeKey
+}
+
+// ── Tab overview (标签总览) ─────────────────────────────────────────────────────
+// Every open tab as a card. ⇧⌘\ is Safari's "Show All Tabs".
+const overviewOpen = ref(false)
+const overviewShortcut = navigator.userAgent.toLowerCase().includes('mac') ? '⇧⌘\\' : 'Ctrl+Shift+\\'
+
+function onOverviewShortcut(e: KeyboardEvent) {
+  if (e.isComposing || e.altKey || !e.shiftKey || !(e.metaKey || e.ctrlKey)) return
+  if (e.code !== 'Backslash') return
+  e.preventDefault()
+  closeMenus()
+  overviewOpen.value = !overviewOpen.value
 }
 
 const isFullscreenLayout = ref(false)
@@ -98,6 +92,34 @@ const dragFrom = ref<number | null>(null)
 const dragGroupId = ref<string | null>(null)
 const dropAt = ref<number | null>(null)
 const tabsScrollRef = ref<HTMLElement | null>(null)
+
+const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+
+/**
+ * Brings the active tab to the middle of the strip, so the tabs on both sides
+ * of it stay in reach. Near either end the strip stops at its edge.
+ */
+function scrollActiveTabIntoView(smooth = true) {
+  const container = tabsScrollRef.value
+  const tab = container?.querySelector<HTMLElement>('.tab.active')
+  if (!container || !tab) return
+
+  // Group members have a different offset parent, so measure both in viewport
+  // coordinates and move the tab strip by the distance between the centres.
+  const viewport = container.getBoundingClientRect()
+  const bounds = tab.getBoundingClientRect()
+  const offset = (bounds.left + bounds.width / 2) - (viewport.left + viewport.width / 2)
+  const max = container.scrollWidth - container.clientWidth
+  const target = Math.min(max, Math.max(0, container.scrollLeft + offset))
+  if (Math.abs(target - container.scrollLeft) < 1) return
+  container.scrollTo({ left: target, behavior: smooth && !reducedMotion?.matches ? 'smooth' : 'auto' })
+}
+
+// Wait for the new tab / active class to reach the DOM. On mount, a restored
+// active tab may already be outside the visible strip: jump there at once.
+watch([() => reader.activeKey, tabsScrollRef], ([, el], [, previous]) => {
+  scrollActiveTabIntoView(el === previous)
+}, { flush: 'post' })
 
 /** Index in `reader.tabs` the pointer currently sits before. */
 function dropIndexAt(clientX: number): number {
@@ -240,14 +262,17 @@ const homeTitle = computed(() => {
   return collections.collectionById(selection.activeCollectionId)?.name ?? t('sidebar.allPapers')
 })
 
+// Picking a tab in the strip goes straight to it, so an open overview closes.
 function showHome() {
   reader.showList()
+  overviewOpen.value = false
 }
 
 // One activation path for every tab kind — MainView follows `reader.activeTab`
 // and swaps the centre pane accordingly.
 function switchTab(slug: string) {
   reader.switchTab(slug)
+  overviewOpen.value = false
 }
 
 function startDrag(e: MouseEvent) {
@@ -275,9 +300,16 @@ function clearRefreshTimers() {
   refreshTimers = []
 }
 
+let lastLayoutQuery = 0
 function scheduleWindowLayoutRefresh() {
   clearRefreshTimers()
-  void refreshWindowLayout()
+  // A drag-resize fires both resize events every frame; ask the window at most
+  // every 150 ms meanwhile, and let the trailing checks below settle the result.
+  const now = performance.now()
+  if (now - lastLayoutQuery > 150) {
+    lastLayoutQuery = now
+    void refreshWindowLayout()
+  }
   refreshTimers = [80, 180, 360].map(delay =>
     window.setTimeout(() => {
       void refreshWindowLayout()
@@ -285,18 +317,27 @@ function scheduleWindowLayoutRefresh() {
   )
 }
 
+let unmounted = false
 onMounted(async () => {
-  await refreshWindowLayout()
-  unlistenResize = await appWindow.onResized(scheduleWindowLayoutRefresh)
+  // The page's own listeners first: the window calls below can be slow or fail,
+  // and the overview shortcut must work from the start either way.
   window.addEventListener('resize', scheduleWindowLayoutRefresh)
   document.addEventListener('mousedown', onDocumentMouseDown)
+  window.addEventListener('keydown', onOverviewShortcut)
+  await refreshWindowLayout()
+  const unlisten = await appWindow.onResized(scheduleWindowLayoutRefresh).catch(() => null)
+  // Unmounted while that was pending: nothing else will release it.
+  if (unmounted) unlisten?.()
+  else unlistenResize = unlisten
 })
 
 onUnmounted(() => {
+  unmounted = true
   clearRefreshTimers()
   unlistenResize?.()
   window.removeEventListener('resize', scheduleWindowLayoutRefresh)
   document.removeEventListener('mousedown', onDocumentMouseDown)
+  window.removeEventListener('keydown', onOverviewShortcut)
 })
 
 async function minimizeWindow() {
@@ -398,7 +439,11 @@ async function closeWindow() {
 
           <!-- Members fold in and out rather than blinking: each tab animates its
                own width, and the tabs to the right slide along with it. -->
-          <TransitionGroup name="tabfold">
+          <TransitionGroup
+            name="tabfold"
+            @after-enter="scrollActiveTabIntoView()"
+            @after-leave="scrollActiveTabIntoView()"
+          >
             <div
               v-for="item in (segment.group.collapsed ? [] : segment.items)"
               :key="item.tab.slug"
@@ -435,6 +480,15 @@ async function closeWindow() {
     <!-- Right area — draggable filler + right-sidebar toggle -->
     <div class="tl-right" data-tauri-drag-region @mousedown="startDrag">
       <button
+        class="titlebar-toggle-btn tab-overview-btn"
+        :class="{ active: overviewOpen }"
+        :title="t('tabOverview.button', { shortcut: overviewShortcut })"
+        @mousedown.stop
+        @click="closeMenus(); overviewOpen = !overviewOpen"
+      >
+        <Icon icon="fluent:tab-desktop-multiple-24-regular" width="19" height="19" />
+      </button>
+      <button
         class="titlebar-toggle-btn"
         :class="{ active: props.rightSidebarOpen }"
         :title="props.rightSidebarOpen ? t('pdf.hideSidebar') : t('pdf.showSidebar')"
@@ -466,6 +520,8 @@ async function closeWindow() {
         </button>
       </div>
     </div>
+
+    <TabOverview :open="overviewOpen" :home-title="homeTitle" @close="overviewOpen = false" />
 
     <!-- ── Tab context menu ──────────────────────────────────────────────── -->
     <Teleport to="body">
@@ -553,7 +609,8 @@ async function closeWindow() {
 .titlebar {
   --traffic-space: 76px;
   --left-toggle-space: 34px;
-  --right-controls-space: 60px;
+  /* Tab overview + right-sidebar toggles: 2 × 30px, gaps and padding. */
+  --right-controls-space: 94px;
   height: 38px;
   display: flex;
   align-items: stretch;
@@ -569,7 +626,7 @@ async function closeWindow() {
 }
 .titlebar.windows-layout {
   --traffic-space: 0px;
-  --right-controls-space: 174px;
+  --right-controls-space: 208px;
 }
 
 .tl-space {

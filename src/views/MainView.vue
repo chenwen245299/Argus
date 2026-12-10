@@ -268,6 +268,12 @@ const activeTabKind = computed(() => {
 const showCanvas = computed(() => activeTabKind.value === 'canvas')
 const showSnippetLibrary = computed(() => activeTabKind.value === 'snippets')
 const showWriting = computed(() => activeTabKind.value === 'writing')
+const showPaperList = computed(() =>
+  !readerStore.activeSlug && !showCanvas.value && !showSnippetLibrary.value && !showWriting.value)
+// Mounted the first time it is needed (a launch that restores a paper tab
+// does not build it), then kept.
+const paperListMounted = ref(showPaperList.value)
+watch(showPaperList, shown => { if (shown) paperListMounted.value = true })
 
 /** The open canvas ids, in tab order. */
 const openCanvasIds = computed(() =>
@@ -1048,6 +1054,7 @@ watch(
           <LeftSidebar
             v-model:show-settings="showSettings"
             class="left-sidebar-panel"
+            :style="{ width: leftWidth + 'px' }"
             :snippet-library-visible="showSnippetLibrary"
             :active-snippet-library-id="activeSnippetLibraryId"
             :active-workspace="activeWorkspace"
@@ -1126,12 +1133,13 @@ watch(
             class="center-fill"
             @select-paper="onWritingSelectPaper"
           />
-          <!-- The canvas panels above are a separate v-for, so the fallback has
-               to exclude canvas mode explicitly rather than ride the chain. -->
-          <div v-else-if="!showCanvas" class="center-fill">
-            <PaperList />
-          </div>
         </template>
+        <!-- The list stays mounted once shown: opening a paper and coming back
+             used to rebuild it, re-read every canvas's note titles and lose the
+             scroll position and selection. -->
+        <div v-if="paperListMounted" v-show="showPaperList" class="center-fill">
+          <PaperList :shown="showPaperList" />
+        </div>
       </div>
 
       <Transition name="right-panel">
@@ -1149,6 +1157,7 @@ watch(
 
           <RightSidebar
             class="right-sidebar-panel"
+            :style="{ width: rightWidth + 'px' }"
             :active-tab="sidebarTab"
             @update:active-tab="sidebarTab = $event"
             @open-settings="openSettingsOnAi"
@@ -1383,17 +1392,19 @@ watch(
 }
 .workspace-empty p { margin: 0; font-size: var(--font-size-sm); }
 
+/* While a sidebar slides open or closed only its box changes width: the panel
+   inside keeps its own width and is clipped, so a long chat or collection tree
+   does not lay out again on every frame of the animation. */
 .left-panel-wrap {
   display: flex;
   flex-shrink: 0;
   overflow: hidden;
-  will-change: width, min-width, opacity;
   align-self: stretch;
   height: 100%;
 }
 
 .left-sidebar-panel {
-  flex: 1;
+  flex: 0 0 auto;
   min-width: 0;
   height: 100%;
 }
@@ -1415,16 +1426,17 @@ watch(
 
 .right-panel-wrap {
   display: flex;
+  /* Clipped on the left as it narrows, so the panel slides off to the right. */
+  justify-content: flex-end;
   flex-shrink: 0;
   min-width: 301px;
   overflow: hidden;
-  will-change: width, min-width, opacity;
   align-self: stretch;
   height: 100%;
 }
 
 .right-sidebar-panel {
-  flex: 1;
+  flex: 0 0 auto;
   min-width: 0;
   height: 100%;
 }
